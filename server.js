@@ -707,15 +707,26 @@ async function generateAssessmentReport(sessionId, userId) {
     doc.fillColor('#1e293b').fontSize(14)
       .text('Performance Summary', 70, chartY + 10, { underline: true });
 
-    const chartBuffer = await createScoreChart({
+    const scoreSummary = {
       mcq: testResult.score,
       audio: testResult.audioScore,
       text: testResult.textScore,
       video: testResult.videoScore,
       combined: testResult.combinedScore,
-    });
+    };
+    const chartBuffer = await createScoreChart(scoreSummary);
 
-    doc.image(chartBuffer, 110, chartY + 40, { fit: [400, 250] }); // moved down to avoid overlap
+    if (chartBuffer) {
+      doc.image(chartBuffer, 110, chartY + 40, { fit: [400, 250] }); // moved down to avoid overlap
+    } else {
+      // Canvas unavailable — render scores as a simple text list instead.
+      let ty = chartY + 50;
+      doc.font('Helvetica').fontSize(12).fillColor('#334155');
+      Object.entries(scoreSummary).forEach(([k, v]) => {
+        doc.text(`${k.toUpperCase()}: ${Number(v || 0).toFixed(2)} / 100`, 80, ty);
+        ty += 22;
+      });
+    }
 
     doc.fontSize(12).fillColor('#475569')
       .text(`MCQ Score: ${testResult.score.toFixed(2)}/100`, 60, chartY + 280)
@@ -820,6 +831,11 @@ async function generateAssessmentReport(sessionId, userId) {
 
 
 async function createScoreChart(scores) {
+  // Canvas (native module) is optional. If unavailable, skip the chart image —
+  // the report still generates with the scores listed as text.
+  if (!createCanvas) {
+    return null;
+  }
   const canvas = createCanvas(700, 400);
   const ctx = canvas.getContext('2d');
   const keys = Object.keys(scores);
@@ -852,7 +868,12 @@ async function createScoreChart(scores) {
 
 
 async function waitForScores(sessionId) {
-  const maxAttempts = 30;
+  // Poll briefly for async evaluations to settle, but never block report
+  // generation: audio/text/video evaluation may legitimately fail or be
+  // unavailable, in which case scores default to 0 and we proceed.
+  const maxAttempts = 10;        // up to ~30s total
+  const intervalMs = 3 * 1000;   // 3s between checks
+  const TERMINAL = ['completed', 'failed', 'skipped'];
   let attempts = 0;
 
   while (attempts < maxAttempts) {
@@ -862,22 +883,17 @@ async function waitForScores(sessionId) {
       VoiceAnswer.find({ assessmentSession: sessionId })
     ]);
 
-    // Enhanced check for text evaluation completion
-    const scoresReady = testResult &&
-      testResult.audioScore !== undefined &&
-      testResult.textScore !== undefined && // Ensure textScore is checked
-      testResult.videoScore !== undefined &&
-      testResult.combinedScore !== undefined;
+    // Scores are stored by calculateAndStoreScores (which runs before this),
+    // so combinedScore being present means we have a result to report on.
+    const scoresReady = testResult && testResult.combinedScore !== undefined && testResult.combinedScore !== null;
 
+    // "Complete" = every async job has reached a terminal state. A FAILED
+    // video/audio/text evaluation counts as terminal (we don't wait forever).
     const processingComplete =
-      (!recording || recording.videoAnalysis?.status === 'completed') &&
+      (!recording || TERMINAL.includes(recording.videoAnalysis?.status) || !recording.videoAnalysis?.status) &&
       voiceAnswers.every(a =>
-        (a.processingStatus === 'completed' ||
-          a.processingStatus === 'failed' ||
-          a.processingStatus === 'skipped') &&
-        (a.textEvaluation?.status === 'completed' ||
-          a.textEvaluation?.status === 'failed' ||
-          a.textEvaluation?.status === 'skipped')
+        TERMINAL.includes(a.processingStatus) &&
+        (TERMINAL.includes(a.textEvaluation?.status) || !a.textEvaluation?.status)
       );
 
     if (scoresReady && processingComplete) {
@@ -885,11 +901,12 @@ async function waitForScores(sessionId) {
     }
 
     attempts++;
-    await new Promise(resolve => setTimeout(resolve, 2 * 60 * 1000)); // 5 minutes
-
+    await new Promise(resolve => setTimeout(resolve, intervalMs));
   }
 
-  throw new Error('Timeout waiting for scores to be calculated');
+  // Timed out waiting for async evals — proceed with whatever scores exist
+  // rather than failing the whole report (results still update).
+  console.warn(`[waitForScores] Proceeding after timeout for session ${sessionId} (some evaluations may be incomplete)`);
 }
 
 async function sendReportEmail(userEmail, reportUrl, candidateEmail, jobTitle) {
@@ -949,7 +966,7 @@ app.get('/api/resumes/:resumeId', authenticateJWT, verifyOwnership(Resume), asyn
         : 'inline'
     });
 
-    const url = await getSignedUrl(s3, command); // 1 hour expiration
+    const url = await presign(command); // 1 hour expiration
 
     res.json({
       success: true,
@@ -1133,7 +1150,7 @@ app.post('/api/resumes/bulk-download', authenticateJWT, async (req, res) => {
       ResponseContentDisposition: `attachment; filename="bulk_resumes_${new Date().toISOString().split('T')[0]}.zip"`
     });
 
-    const downloadUrl = await getSignedUrl(s3, downloadCommand, { expiresIn: 3600 }); // 1 hour
+    const downloadUrl = await presign(downloadCommand, { expiresIn: 3600 }); // 1 hour
 
     console.log('🎉 [BULK DOWNLOAD API] Bulk download completed successfully:', {
       successCount,
@@ -1197,7 +1214,7 @@ app.post('/api/merged-pdf/generate/:sessionId', authenticateJWT, verifyOwnership
         ResponseContentDisposition: req.query.download ? `attachment; filename="${result.filename}"` : `inline`
       });
 
-      const downloadUrl = await getSignedUrl(s3, command, { expiresIn: 3600 }); // 1 hour
+      const downloadUrl = await presign(command, { expiresIn: 3600 }); // 1 hour
 
       console.log(`✅ [MERGED PDF API] Generated merged PDF: ${result.mergedDocumentId}`);
 
@@ -1298,7 +1315,7 @@ app.get('/api/merged-pdf/:mergedDocId', authenticateJWT, async (req, res) => {
         : 'inline'
     });
 
-    const url = await getSignedUrl(s3, command, { expiresIn: 3600 }); // 1 hour
+    const url = await presign(command, { expiresIn: 3600 }); // 1 hour
 
     res.json({
       success: true,
@@ -1466,7 +1483,7 @@ app.post('/api/merged-pdf/bulk-download', authenticateJWT, async (req, res) => {
       ResponseContentDisposition: `attachment; filename="bulk_merged_pdfs_${new Date().toISOString().split('T')[0]}.zip"`
     });
 
-    const downloadUrl = await getSignedUrl(s3, downloadCommand, { expiresIn: 3600 }); // 1 hour
+    const downloadUrl = await presign(downloadCommand, { expiresIn: 3600 }); // 1 hour
 
     console.log('🎉 [MERGED PDF BULK] Bulk download completed successfully:', {
       successCount,
@@ -1525,7 +1542,7 @@ app.get('/api/job-descriptions/:jobDescriptionId', authenticateJWT, verifyOwners
         : undefined
     });
 
-    const url = await getSignedUrl(s3, command); // 5 minutes
+    const url = await presign(command); // 5 minutes
     res.status(200).json({ url });
   } catch (error) {
     console.error('Error retrieving job description:', error.message);
@@ -1562,7 +1579,7 @@ app.get('/api/job-descriptions/:id/content', authenticateJWT, verifyOwnership(Jo
       Key: jd.s3Key
     });
 
-    const url = await getSignedUrl(s3, command);
+    const url = await presign(command);
     const response = await axios.get(url, { responseType: 'arraybuffer' });
 
     res.status(200).send(response.data);
@@ -2134,12 +2151,90 @@ app.get('/api/candidate-filtering', authenticateJWT, async (req, res) => {
 
       return {
         ...candidate.toObject(),
+        source: 'match',
         testScore: testScore || null,
         assessmentSession: session || null
       };
     });
 
-    res.status(200).json(enrichedResponses);
+    // Track emails already represented (dedupe across sources)
+    const seenEmails = new Set(
+      enrichedResponses
+        .map(c => (c.matchingResult?.[0]?.["Resume Data"]?.email || '').toLowerCase())
+        .filter(Boolean)
+    );
+
+    // Helper to shape a non-match candidate into the table's expected structure
+    const makeCandidate = (idPrefix, doc, { name, email, phone, jobTitle, resumeId, jobDescriptionId, createdAt, source }) => ({
+      _id: `${idPrefix}_${doc._id}`,
+      source,
+      createdAt: createdAt || doc.createdAt || new Date(),
+      resumeId: resumeId || null,
+      jobDescriptionId: jobDescriptionId || (jobTitle ? { title: jobTitle } : null),
+      matchingResult: [{
+        "Resume Data": {
+          name: name || email,
+          email,
+          mobile_number: phone || '',
+          "Job Title": jobTitle || 'N/A',
+          "Matching Percentage": 0,
+          skills: [],
+        },
+        Analysis: {}
+      }],
+      testScore: testScores.find(ts => ts.candidateEmail === email) || null,
+      assessmentSession: sessions.find(s => s.candidateEmail === email) || null,
+    });
+
+    // Step 4: Scheduled-test candidates owned by this user
+    const scheduledTests = await ScheduledTest.find({ user: req.user.id })
+      .populate('resumeId', 'title filename')
+      .populate('jobDescriptionId', 'title filename')
+      .sort({ createdAt: -1 });
+
+    const scheduledCandidates = [];
+    for (const st of scheduledTests) {
+      const email = (st.candidateEmail || '').toLowerCase();
+      if (!email || seenEmails.has(email)) continue;
+      seenEmails.add(email);
+      scheduledCandidates.push(makeCandidate('st', st, {
+        name: st.candidateName,
+        email: st.candidateEmail,
+        jobTitle: st.jobDescriptionId?.title,
+        resumeId: st.resumeId || null,
+        jobDescriptionId: st.jobDescriptionId || null,
+        createdAt: st.createdAt,
+        source: 'scheduled-test',
+      }));
+    }
+
+    // Step 5: Job-portal applicants (jobs posted by a JobPoster sharing this user's email)
+    const applicationCandidates = [];
+    const poster = await JobPoster.findOne({ email: req.user.email });
+    if (poster) {
+      const jobs = await JobPost.find({ postedBy: poster._id });
+      const jobMap = jobs.reduce((m, j) => { m[String(j._id)] = j; return m; }, {});
+      const applications = await Application.find({ jobId: { $in: jobs.map(j => j._id) } }).sort({ appliedAt: -1 });
+      for (const app of applications) {
+        const email = (app.candidateEmail || '').toLowerCase();
+        if (!email || seenEmails.has(email)) continue;
+        seenEmails.add(email);
+        const job = jobMap[String(app.jobId)];
+        applicationCandidates.push(makeCandidate('app', app, {
+          name: app.candidateName,
+          email: app.candidateEmail,
+          phone: app.candidatePhone,
+          jobTitle: job?.title,
+          resumeId: app.resumeFile ? { title: 'Application Resume', filename: app.resumeFile, s3Key: app.resumeFile } : null,
+          jobDescriptionId: job ? { title: job.title } : null,
+          createdAt: app.appliedAt,
+          source: 'job-application',
+        }));
+      }
+    }
+
+    const merged = [...enrichedResponses, ...scheduledCandidates, ...applicationCandidates];
+    res.status(200).json(merged);
   } catch (error) {
     console.error('Error fetching candidate filtering data:', error.message);
     res.status(500).json({ error: 'Failed to fetch candidate filtering data.' });
@@ -3030,7 +3125,7 @@ async function getSignedUrlForS3(key) {
     Bucket: process.env.MINIO_BUCKET_NAME,
     Key: key
   });
-  return getSignedUrl(s3, command); // 1 hour
+  return presign(command); // 1 hour
 }
 // Enhanced processTranscription with proper temp file handling
 // Enhanced audio validation with better silence detection
@@ -3708,15 +3803,19 @@ async function sendScheduledTestConfirmationEmail(scheduledTest) {
           </div>
           
           <div style="text-align: center; margin: 30px 0;">
-            <p style="color: #6b7280; font-size: 14px; margin-bottom: 15px;">
-              📧 You will receive your assessment link via email when the scheduled time arrives
+            <a href="${scheduledTest.testLink}"
+               style="background-color: #2563eb; color: #ffffff; padding: 14px 34px; text-decoration: none; border-radius: 8px; display: inline-block; font-size: 16px; font-weight: bold;">
+              Start Your Assessment
+            </a>
+            <p style="color: #6b7280; font-size: 13px; margin-top: 16px;">
+              The assessment is available from <strong>${scheduledTest.scheduledDateTime.toLocaleString()}</strong>
+              and closes on <strong>${scheduledTest.expiresAt.toLocaleString()}</strong>.
+              If you open it earlier, it will let you in once the scheduled time arrives.
             </p>
-            <div style="background-color: #f3f4f6; padding: 15px; border-radius: 8px; display: inline-block;">
-              <p style="margin: 0; color: #374151; font-family: monospace; font-size: 12px; word-break: break-all;">
-                Assessment Link Preview:<br/>
-                <span style="color: #2563eb;">${scheduledTest.testLink}</span>
-              </p>
-            </div>
+            <p style="margin: 12px 0 0; color: #374151; font-size: 12px; word-break: break-all;">
+              Or copy this link into your browser:<br/>
+              <a href="${scheduledTest.testLink}" style="color: #2563eb;">${scheduledTest.testLink}</a>
+            </p>
           </div>
           
           <div style="border-top: 2px solid #e5e7eb; padding-top: 20px; margin-top: 30px;">
@@ -3935,6 +4034,32 @@ const s3 = new S3Client({
   maxAttempts: 3,
   retryMode: 'standard'
 });
+
+// Separate client used ONLY to sign download/view URLs. Lets MinIO be written
+// to over an internal/local address (MINIO_ENDPOINT) while serving files to
+// clients over a publicly reachable host (MINIO_PUBLIC_ENDPOINT). Falls back to
+// MINIO_ENDPOINT when no public endpoint is configured (local dev unchanged).
+const MINIO_PUBLIC_ENDPOINT = process.env.MINIO_PUBLIC_ENDPOINT || process.env.MINIO_ENDPOINT;
+const MINIO_PUBLIC_SECURE = process.env.MINIO_PUBLIC_SECURE !== undefined
+  ? (process.env.MINIO_PUBLIC_SECURE === 'true' || process.env.MINIO_PUBLIC_SECURE === 'True')
+  : (process.env.MINIO_SECURE === 'true' || process.env.MINIO_SECURE === 'True');
+
+const s3Presign = new S3Client({
+  region: process.env.MINIO_REGION || 'us-east-1',
+  endpoint: `${MINIO_PUBLIC_SECURE ? 'https' : 'http'}://${MINIO_PUBLIC_ENDPOINT}`,
+  credentials: {
+    accessKeyId: process.env.MINIO_ACCESS_KEY,
+    secretAccessKey: process.env.MINIO_SECRET_KEY
+  },
+  forcePathStyle: true,
+  tls: MINIO_PUBLIC_SECURE,
+});
+
+// Build a presigned URL using the public-facing endpoint so links resolve from
+// any device/deployment, not just where the write-endpoint lives.
+function presign(command, opts = {}) {
+  return getSignedUrl(s3Presign, command, opts);
+}
 
 // Make s3 instance globally accessible
 global.s3 = s3;
@@ -4924,6 +5049,137 @@ app.patch('/api/update-answer/:token', async (req, res) => {
   }
 });
 
+// DEV-ONLY: inject a "completed" assessment with scores (no real evaluation).
+// Useful for seeding test data. Disabled when NODE_ENV=production.
+app.post('/api/debug/complete-session/:sessionId', authenticateJWT, async (req, res) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(403).json({ error: 'Disabled in production' });
+  }
+  try {
+    const { sessionId } = req.params;
+    const session = await AssessmentSession.findById(sessionId);
+    if (!session) return res.status(404).json({ error: 'Assessment session not found' });
+
+    const b = req.body || {};
+    const score = b.score ?? 75;
+    const audioScore = b.audioScore ?? 70;
+    const textScore = b.textScore ?? 80;
+    const videoScore = b.videoScore ?? 65;
+    const combinedScore = b.combinedScore ??
+      Math.round(score * 0.4 + ((audioScore * 0.1) + (textScore * 0.8) + (videoScore * 0.1)) * 0.6);
+
+    const testResult = await TestResult.findOneAndUpdate(
+      { assessmentSession: session._id },
+      {
+        $set: {
+          candidateEmail: session.candidateEmail,
+          jobTitle: session.jobTitle,
+          score, audioScore, textScore, videoScore, combinedScore,
+          status: 'completed',
+          assessmentSession: session._id,
+          user: session.user,
+        },
+      },
+      { upsert: true, new: true }
+    );
+
+    session.status = 'completed';
+    session.completedAt = session.completedAt || new Date();
+    session.reportStatus = 'completed';
+    session.reportGeneratedAt = new Date();
+    session.testResult = testResult._id;
+    await session.save();
+
+    await ScheduledTest.findOneAndUpdate(
+      { assessmentSession: session._id },
+      { status: 'completed', completedAt: new Date() }
+    );
+
+    res.json({
+      success: true,
+      sessionId: session._id,
+      candidate: session.candidateEmail,
+      scores: { score, audioScore, textScore, videoScore, combinedScore },
+    });
+  } catch (error) {
+    console.error('Debug complete-session failed:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// Re-run scoring + report generation for a session whose results got stuck
+// (e.g. a previously failed reportStatus). Safe to call repeatedly.
+app.post('/api/reprocess-assessment/:sessionId', authenticateJWT, verifyOwnership(AssessmentSession), async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+    // Allow reprocessing even if a prior run is marked completed/processing.
+    await AssessmentSession.findByIdAndUpdate(sessionId, { reportStatus: 'pending' });
+    const report = await processAssessmentCompletion(sessionId, req.user.id);
+    res.json({ success: true, message: 'Assessment reprocessed', report });
+  } catch (error) {
+    console.error('Reprocess failed:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// List the logged-in user's assessment reports (for the Reports page).
+app.get('/api/reports/user', authenticateJWT, async (req, res) => {
+  try {
+    const sessions = await AssessmentSession.find({ user: req.user.id }).sort({ _id: -1 }).lean();
+    const sessionIds = sessions.map(s => s._id);
+
+    const [results, scheduled, reportDocs] = await Promise.all([
+      TestResult.find({ assessmentSession: { $in: sessionIds } }).lean(),
+      ScheduledTest.find({ assessmentSession: { $in: sessionIds } }).lean(),
+      Report.find({ assessmentSession: { $in: sessionIds } }).lean(),
+    ]);
+
+    const index = (arr) => arr.reduce((m, x) => { m[String(x.assessmentSession)] = x; return m; }, {});
+    const trMap = index(results);
+    const stMap = index(scheduled);
+    const rpMap = index(reportDocs);
+
+    const reports = sessions.map(s => {
+      const id = String(s._id);
+      const tr = trMap[id];
+      const st = stMap[id];
+      return {
+        id,
+        candidate: st?.candidateName || (s.candidateEmail ? s.candidateEmail.split('@')[0] : 'Candidate'),
+        email: s.candidateEmail || '',
+        position: s.jobTitle || 'N/A',
+        company: '',
+        date: s.completedAt || s.reportGeneratedAt || s.startedAt || null,
+        score: (tr && (tr.combinedScore ?? tr.score)) ?? null,
+        status: s.reportStatus || s.status || 'pending',
+        hasReport: !!rpMap[id],
+      };
+    });
+
+    res.json({ success: true, reports });
+  } catch (error) {
+    console.error('Fetch user reports failed:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// Get a signed download URL for a session's report PDF.
+app.get('/api/reports/:assessmentSessionId', authenticateJWT, async (req, res) => {
+  try {
+    const { assessmentSessionId } = req.params;
+    const report = await Report.findOne({ assessmentSession: assessmentSessionId }).sort({ createdAt: -1 });
+    if (!report) {
+      return res.status(404).json({ success: false, error: 'No report PDF found for this assessment' });
+    }
+    const command = new GetObjectCommand({ Bucket: process.env.MINIO_BUCKET_NAME, Key: report.s3Key });
+    const url = await presign(command, { expiresIn: 3600 });
+    res.json({ success: true, url, filename: report.filename });
+  } catch (error) {
+    console.error('Get report URL failed:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 // Add near other endpoints
 app.post('/api/generate-report/:sessionId', authenticateJWT, verifyOwnership(AssessmentSession), async (req, res) => {
   try {
@@ -4937,7 +5193,7 @@ app.post('/api/generate-report/:sessionId', authenticateJWT, verifyOwnership(Ass
       Bucket: process.env.MINIO_BUCKET_NAME,
       Key: report.s3Key
     });
-    const downloadUrl = await getSignedUrl(s3, command, { expiresIn: 3600 });
+    const downloadUrl = await presign(command, { expiresIn: 3600 });
 
     // Send email notification
     const session = await AssessmentSession.findById(sessionId);
@@ -5132,7 +5388,7 @@ app.get('/api/recording/:id/play', async (req, res) => {
       Key: recording.videoPath
     });
 
-    const url = await getSignedUrl(s3, command);
+    const url = await presign(command);
     res.json({ url });
   } catch (error) {
     res.status(500).json({ error: 'Failed to get recording' });
@@ -5161,7 +5417,7 @@ app.get('/api/video/:videoKey', authenticateJWT, async (req, res) => {
       Key: s3Key
     });
 
-    const url = await getSignedUrl(s3, command, { expiresIn: 3600 }); // 1 hour expiry
+    const url = await presign(command, { expiresIn: 3600 }); // 1 hour expiry
 
     res.json({ url });
   } catch (error) {
@@ -5190,7 +5446,7 @@ app.get('/api/screen/:screenKey', authenticateJWT, async (req, res) => {
       Key: s3Key
     });
 
-    const url = await getSignedUrl(s3, command, { expiresIn: 3600 }); // 1 hour expiry
+    const url = await presign(command, { expiresIn: 3600 }); // 1 hour expiry
 
     res.json({ url });
   } catch (error) {
@@ -5218,7 +5474,7 @@ app.get('/api/video/:videoKey', authenticateJWT, async (req, res) => {
       Key: recording.videoPath
     });
 
-    const url = await getSignedUrl(s3, command, { expiresIn: 3600 }); // 1 hour expiration
+    const url = await presign(command, { expiresIn: 3600 }); // 1 hour expiration
     res.json({ url });
   } catch (error) {
     console.error('Error retrieving video:', error);
@@ -5247,7 +5503,7 @@ app.get('/api/video/:videoKey/download', authenticateJWT, async (req, res) => {
       ResponseContentDisposition: `attachment; filename="${videoKey}"`
     });
 
-    const url = await getSignedUrl(s3, command, { expiresIn: 3600 }); // 1 hour expiration
+    const url = await presign(command, { expiresIn: 3600 }); // 1 hour expiration
     res.json({ url });
   } catch (error) {
     console.error('Error downloading video:', error);
@@ -5275,7 +5531,7 @@ app.get('/api/screen/:screenKey', authenticateJWT, async (req, res) => {
       Key: recording.screenPath
     });
 
-    const url = await getSignedUrl(s3, command, { expiresIn: 3600 }); // 1 hour expiration
+    const url = await presign(command, { expiresIn: 3600 }); // 1 hour expiration
     res.json({ url });
   } catch (error) {
     console.error('Error retrieving screen recording:', error);
@@ -5304,7 +5560,7 @@ app.get('/api/screen/:screenKey/download', authenticateJWT, async (req, res) => 
       ResponseContentDisposition: `attachment; filename="${screenKey}"`
     });
 
-    const url = await getSignedUrl(s3, command, { expiresIn: 3600 }); // 1 hour expiration
+    const url = await presign(command, { expiresIn: 3600 }); // 1 hour expiration
     res.json({ url });
   } catch (error) {
     console.error('Error downloading screen recording:', error);
@@ -5332,7 +5588,7 @@ app.get('/api/audio/:audioKey', authenticateJWT, async (req, res) => {
       Key: voiceAnswer.audioPath
     });
 
-    const url = await getSignedUrl(s3, command, { expiresIn: 3600 }); // 1 hour expiration
+    const url = await presign(command, { expiresIn: 3600 }); // 1 hour expiration
     res.json({ url });
   } catch (error) {
     console.error('Error retrieving audio:', error);
@@ -5361,7 +5617,7 @@ app.get('/api/audio/:audioKey/download', authenticateJWT, async (req, res) => {
       ResponseContentDisposition: `attachment; filename="${audioKey}"`
     });
 
-    const url = await getSignedUrl(s3, command, { expiresIn: 3600 }); // 1 hour expiration
+    const url = await presign(command, { expiresIn: 3600 }); // 1 hour expiration
     res.json({ url });
   } catch (error) {
     console.error('Error downloading audio:', error);
@@ -5724,7 +5980,7 @@ async function sendReportToHR(sessionId, userId, s3Key) {
       Bucket: process.env.MINIO_BUCKET_NAME,
       Key: s3Key
     });
-    const downloadUrl = await getSignedUrl(s3, command, { expiresIn: 604800 }); // 7 days
+    const downloadUrl = await presign(command, { expiresIn: 604800 }); // 7 days
 
     // Send email
     const mailOptions = {
@@ -7939,7 +8195,7 @@ app.post('/api/offer-letter/generate', authenticateJWT, async (req, res) => {
       Bucket: process.env.MINIO_BUCKET_NAME,
       Key: s3Key
     });
-    const offerLetterUrl = await getSignedUrl(s3, command, { expiresIn: 604800 }); // 7 days
+    const offerLetterUrl = await presign(command, { expiresIn: 604800 }); // 7 days
 
     // Update candidate decision with offer letter details
     candidateDecision.offerLetterGenerated = true;
@@ -8059,7 +8315,7 @@ app.post('/api/rejection-report/generate', authenticateJWT, async (req, res) => 
       Bucket: process.env.MINIO_BUCKET_NAME,
       Key: s3Key
     });
-    const rejectionReportUrl = await getSignedUrl(s3, command, { expiresIn: 604800 }); // 7 days
+    const rejectionReportUrl = await presign(command, { expiresIn: 604800 }); // 7 days
 
     // Update candidate decision with rejection report details
     candidateDecision.rejectionLetterGenerated = true;
@@ -8189,7 +8445,7 @@ app.post('/api/rejection-report/send', authenticateJWT, async (req, res) => {
       Bucket: process.env.MINIO_BUCKET_NAME,
       Key: candidateDecision.rejectionLetterUrl
     });
-    const rejectionReportUrl = await getSignedUrl(s3, command, { expiresIn: 604800 }); // 7 days
+    const rejectionReportUrl = await presign(command, { expiresIn: 604800 }); // 7 days
 
     // Get rejection reason
     const rejectionReason = candidateDecision.rejectionReason === 'Other'
@@ -8536,7 +8792,7 @@ app.post('/api/candidates/select', authenticateJWT, async (req, res) => {
       Bucket: process.env.MINIO_BUCKET_NAME,
       Key: s3Key
     });
-    const offerLetterUrl = await getSignedUrl(s3, command, { expiresIn: 604800 });
+    const offerLetterUrl = await presign(command, { expiresIn: 604800 });
     
     // Send offer letter email to both candidate and HR using the improved service
     const candidateEmail = candidate.email || assessment.candidateEmail || offerData?.candidateEmail;
@@ -9462,7 +9718,7 @@ app.post('/api/offers/finalize', authenticateJWT, async (req, res) => {
       Bucket: process.env.MINIO_BUCKET_NAME,
       Key: s3Key
     });
-    const offerLetterUrl = await getSignedUrl(s3, command, { expiresIn: 604800 }); // 7 days
+    const offerLetterUrl = await presign(command, { expiresIn: 604800 }); // 7 days
 
     // Import both senders for clarity
     const { sendOfferLetter, sendOfferLetterToHR } = require('./services/interviewService');

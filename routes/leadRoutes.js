@@ -6,8 +6,25 @@ const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const { Readable } = require('stream');
 
 // MinIO Configuration
+const MINIO_SECURE = process.env.MINIO_SECURE === 'true' || process.env.MINIO_SECURE === 'True';
 const s3Client = new S3Client({
-  endpoint: `https://${process.env.MINIO_ENDPOINT}`,
+  endpoint: `${MINIO_SECURE ? 'https' : 'http'}://${process.env.MINIO_ENDPOINT}`,
+  region: process.env.MINIO_REGION || 'us-east-1',
+  credentials: {
+    accessKeyId: process.env.MINIO_ACCESS_KEY,
+    secretAccessKey: process.env.MINIO_SECRET_KEY,
+  },
+  forcePathStyle: true,
+});
+
+// Client used only to sign download URLs, against the public-facing endpoint
+// (falls back to MINIO_ENDPOINT for local dev).
+const MINIO_PUBLIC_ENDPOINT = process.env.MINIO_PUBLIC_ENDPOINT || process.env.MINIO_ENDPOINT;
+const MINIO_PUBLIC_SECURE = process.env.MINIO_PUBLIC_SECURE !== undefined
+  ? (process.env.MINIO_PUBLIC_SECURE === 'true' || process.env.MINIO_PUBLIC_SECURE === 'True')
+  : MINIO_SECURE;
+const s3PresignClient = new S3Client({
+  endpoint: `${MINIO_PUBLIC_SECURE ? 'https' : 'http'}://${MINIO_PUBLIC_ENDPOINT}`,
   region: process.env.MINIO_REGION || 'us-east-1',
   credentials: {
     accessKeyId: process.env.MINIO_ACCESS_KEY,
@@ -119,7 +136,7 @@ async function uploadExcelToMinIO(workbook) {
     Key: EXCEL_FILE_KEY,
   });
 
-  const downloadUrl = await getSignedUrl(s3Client, downloadCommand, { expiresIn: 604800 }); // 7 days
+  const downloadUrl = await getSignedUrl(s3PresignClient,downloadCommand, { expiresIn: 604800 }); // 7 days
   return downloadUrl;
 }
 
@@ -240,7 +257,7 @@ router.get('/leads/download-link', async (req, res) => {
     });
 
     // Generate download link (valid for 7 days)
-    const downloadUrl = await getSignedUrl(s3Client, command, { expiresIn: 604800 });
+    const downloadUrl = await getSignedUrl(s3PresignClient,command, { expiresIn: 604800 });
 
     res.status(200).json({
       success: true,
