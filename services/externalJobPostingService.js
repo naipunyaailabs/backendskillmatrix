@@ -283,6 +283,44 @@ async function createExternalJobPost(jobDetails, jobPoster, jobDescriptionBuffer
   }
 }
 
+// Fill company/location/experience/department from data we DO have when the JD
+// text omits them, so the posting + email aren't full of "Not specified".
+function enrichJobDetails(jobDetails, hrCompanyName) {
+  const jd = { ...jobDetails };
+  const blob = `${jd.title || ''} ${jd.description || ''}`;
+
+  // Company: prefer the JD's own value, else the HR account's company.
+  if (!jd.companyName || !String(jd.companyName).trim()) {
+    jd.companyName = (hrCompanyName && String(hrCompanyName).trim()) || '';
+  }
+
+  // Experience: an explicit "N years" wins; else detect fresher / entry-level.
+  if (!jd.experience || !String(jd.experience).trim()) {
+    const yrs = blob.match(/(\d+\s*(?:\+|-|–|to)?\s*\d*)\s*years?/i);
+    if (yrs) jd.experience = yrs[0].trim();
+    else if (/\b(fresher|fresh graduate|entry[-\s]?level|recent graduate|0\s*[-–]\s*1\s*year)\b/i.test(blob))
+      jd.experience = 'Fresher (0–1 years)';
+  }
+
+  // Location: real city if the extractor found one; else fall back to work mode.
+  if (!jd.location || !String(jd.location).trim()) {
+    if (/\bhybrid\b/i.test(blob)) jd.location = 'Hybrid';
+    else if (/\b(remote|work from home|wfh)\b/i.test(blob)) jd.location = 'Remote';
+    else if (/\bon[-\s]?site|in[-\s]?office\b/i.test(blob)) jd.location = 'On-site';
+  }
+
+  // Department: infer from the role title.
+  if (!jd.department || !String(jd.department).trim()) {
+    const t = jd.title || '';
+    if (/\b(ai|ml|machine learning|data scien)/i.test(t)) jd.department = 'AI / Machine Learning';
+    else if (/\bengineer|developer|software\b/i.test(t)) jd.department = 'Engineering';
+    else if (/\bhr|human resource\b/i.test(t)) jd.department = 'Human Resources';
+    else if (/\bsales|business development\b/i.test(t)) jd.department = 'Sales';
+  }
+
+  return jd;
+}
+
 // Main function to handle automatic job posting
 async function handleAutomaticJobPosting(jobDescriptionBuffer, filename, userEmail) {
   try {
@@ -304,8 +342,24 @@ async function handleAutomaticJobPosting(jobDescriptionBuffer, filename, userEma
     }
     
     // Step 2: Extract job details from JD
-    const jobDetails = await extractJobDetailsFromJD(jobDescriptionBuffer, filename);
-    
+    const rawDetails = await extractJobDetailsFromJD(jobDescriptionBuffer, filename);
+
+    // Pull the HR's company from their account so gaps the JD doesn't state get
+    // filled (the JD often omits company/location/experience entirely).
+    let hrCompany = '';
+    try {
+      const User = mongoose.model('User');
+      const hr = await User.findOne({ email: userEmail });
+      hrCompany = hr?.companyName || '';
+    } catch (e) {
+      console.warn('⚠️  Could not load HR company name:', e.message);
+    }
+    const jobDetails = enrichJobDetails(rawDetails, hrCompany);
+    console.log('🪄 Enriched job details:', {
+      company: jobDetails.companyName, location: jobDetails.location,
+      experience: jobDetails.experience, department: jobDetails.department,
+    });
+
     // Step 3: Create job post in external system (pass the job description buffer and filename)
     const result = await createExternalJobPost(jobDetails, validation.jobPoster, jobDescriptionBuffer, filename);
     

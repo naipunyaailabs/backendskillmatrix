@@ -1,15 +1,16 @@
 const mongoose = require('mongoose');
 
 const OfferLetterSchema = new mongoose.Schema({
+  // Optional: the standalone offer generator has no linked candidate/session.
   candidateId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Candidate',
-    required: true
+    required: false
   },
   assessmentSessionId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'AssessmentSession',
-    required: true
+    required: false
   },
   companyId: {
     type: mongoose.Schema.Types.ObjectId,

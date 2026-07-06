@@ -45,18 +45,22 @@ const createTransporter = () => {
   });
 };
 
-// Create S3 client
+// Create S3 client used to sign the "View Offer Letter" link in the email.
+// Sign against the PUBLIC endpoint so the link resolves from the candidate's
+// device, and honour MINIO_SECURE — previously this hardcoded https://, so a
+// plain-HTTP MinIO (local dev) produced an unreachable https link.
 const createS3Client = () => {
-  // Ensure endpoint has protocol
-  let endpoint = process.env.MINIO_ENDPOINT;
-  if (endpoint && !endpoint.startsWith('http')) {
-    endpoint = `https://${endpoint}`;
-  }
-  
+  const host = (process.env.MINIO_PUBLIC_ENDPOINT || process.env.MINIO_ENDPOINT || '')
+    .replace(/^https?:\/\//, '');
+  const secure = process.env.MINIO_PUBLIC_SECURE !== undefined
+    ? (process.env.MINIO_PUBLIC_SECURE === 'true' || process.env.MINIO_PUBLIC_SECURE === 'True')
+    : (process.env.MINIO_SECURE === 'true' || process.env.MINIO_SECURE === 'True');
+
   return new S3Client({
     region: process.env.MINIO_REGION || 'us-east-1',
-    endpoint: endpoint,
+    endpoint: `${secure ? 'https' : 'http'}://${host}`,
     forcePathStyle: true,
+    tls: secure,
     credentials: {
       accessKeyId: process.env.MINIO_ACCESS_KEY,
       secretAccessKey: process.env.MINIO_SECRET_KEY,

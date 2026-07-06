@@ -150,9 +150,12 @@ class IndustrialOfferLetterService {
       
       // Step 6: Save offer letter metadata to database
       console.log('💾 [OFFER LETTER] Saving offer letter metadata...');
+      // Only keep real 24-char ObjectIds; the standalone generator sends
+      // placeholders ("temp_candidate_id") that would fail the ObjectId cast.
+      const oid = (v) => (/^[0-9a-fA-F]{24}$/.test(String(v || '')) ? v : undefined);
       const offerLetter = new OfferLetter({
-        candidateId: offerData.candidateId,
-        assessmentSessionId: offerData.assessmentSessionId,
+        candidateId: oid(offerData.candidateId),
+        assessmentSessionId: oid(offerData.assessmentSessionId),
         companyId: companyId,
         letterheadId: letterheadId,
         s3Key: s3Key,

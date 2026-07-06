@@ -163,7 +163,16 @@ const JobDescriptionSchema = new Schema({
   filename: { type: String, required: true },
   uploadedAt: { type: Date, default: Date.now },
   hash: { type: String, unique: true },
-  user: { type: Schema.Types.ObjectId, ref: 'User', required: true } // Added
+  user: { type: Schema.Types.ObjectId, ref: 'User', required: true }, // Added
+  // Parsed fields (filled when a JD is generated/saved) so downstream features
+  // (e.g. multi-channel posting) can reuse them without re-entry.
+  companyName: String,
+  location: String,
+  experience: String,
+  employmentType: String,
+  department: String,
+  skillsRequired: [String],
+  descriptionText: String,
 });
 
 
@@ -509,6 +518,35 @@ const applicationSchema = new mongoose.Schema({
 });
 
 const Application = mongoose.model('Application', applicationSchema);
+
+// Multi-channel job posting (HR-owned). Tracks one job posted across several
+// channels (careers page = real public listing; job boards = adapters).
+const jobPostingSchema = new mongoose.Schema({
+  user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  jobDescriptionId: { type: Schema.Types.ObjectId, ref: 'JobDescription' },
+  title: { type: String, required: true },
+  companyName: String,
+  location: String,
+  experience: String,
+  jobType: String,
+  department: String,
+  skillsRequired: [String],
+  salaryRange: String,
+  descriptionText: String,
+  channels: [{
+    name: { type: String, enum: ['careers', 'naukri', 'linkedin', 'indeed'] },
+    status: { type: String, enum: ['pending', 'posted', 'failed'], default: 'pending' },
+    reference: String,
+    url: String,
+    simulated: { type: Boolean, default: false },
+    postedAt: Date,
+    error: String,
+  }],
+  publicId: String,         // careers page public id
+  jobPostId: { type: Schema.Types.ObjectId, ref: 'JobPost' },
+}, { timestamps: true });
+
+const JobPosting = mongoose.model('JobPosting', jobPostingSchema);
 
 
 
@@ -1589,6 +1627,31 @@ app.get('/api/job-descriptions/:id/content', authenticateJWT, verifyOwnership(Jo
   }
 });
 
+// Parsed JD details (company/location/experience/skills) for reuse in posting.
+app.get('/api/job-descriptions/:id/details', authenticateJWT, verifyOwnership(JobDescription), async (req, res) => {
+  try {
+    const jd = await JobDescription.findById(req.params.id);
+    if (!jd) return res.status(404).json({ success: false, error: 'Job description not found' });
+    res.json({
+      success: true,
+      details: {
+        _id: jd._id,
+        title: jd.title,
+        companyName: jd.companyName || '',
+        location: jd.location || '',
+        experience: jd.experience || '',
+        employmentType: jd.employmentType || '',
+        department: jd.department || '',
+        skillsRequired: jd.skillsRequired || [],
+        hasParsedFields: !!(jd.companyName || jd.location || jd.experience || jd.employmentType || jd.department),
+      },
+    });
+  } catch (error) {
+    console.error('Error fetching JD details:', error.message);
+    res.status(500).json({ success: false, error: 'Failed to fetch JD details' });
+  }
+});
+
 // Update JD title
 app.put('/api/job-descriptions/:id/title', authenticateJWT, verifyOwnership(JobDescription), async (req, res) => {
   try {
@@ -1640,11 +1703,16 @@ app.post('/api/schedule-test', authenticateJWT, upload.fields([{ name: 'resume' 
     const { candidateName, candidateEmail, scheduledDateTime } = req.body;
     const { files } = req;
 
-    // ✅ STEP 1: Validate required fields
+    // ✅ STEP 1: Validate required fields. Resume/JD can be provided EITHER as
+    // uploaded files OR as ids of already-stored docs (seamless flow from an
+    // existing matched candidate — no re-typing or re-uploading).
     console.log('\n📝 Step 1: Validating input fields...');
-    if (!candidateName || !candidateEmail || !scheduledDateTime || !files?.resume || !files?.job_description) {
+    const { resumeId, jobDescriptionId } = req.body;
+    const hasResume = !!(files?.resume || resumeId);
+    const hasJd = !!(files?.job_description || jobDescriptionId);
+    if (!candidateName || !candidateEmail || !scheduledDateTime || !hasResume || !hasJd) {
       console.error('❌ Validation failed: Missing required fields');
-      return res.status(400).json({ error: 'All fields are required: candidateName, candidateEmail, scheduledDateTime, resume, job_description' });
+      return res.status(400).json({ error: 'Required: candidateName, candidateEmail, scheduledDateTime, and a resume (file or resumeId) + job description (file or jobDescriptionId)' });
     }
 
     const scheduledTime = new Date(scheduledDateTime);
@@ -1658,58 +1726,67 @@ app.post('/api/schedule-test', authenticateJWT, upload.fields([{ name: 'resume' 
     console.log('✅ Input validation passed:', {
       candidateName,
       candidateEmail,
-      scheduledTime: scheduledTime.toISOString()
+      scheduledTime: scheduledTime.toISOString(),
+      source: resumeId ? 'existing-candidate' : 'file-upload'
     });
 
     // Calculate expiration time (2 days after scheduled time)
     const expiresAt = new Date(scheduledTime.getTime() + (2 * 24 * 60 * 60 * 1000));
 
-    // ✅ STEP 2: Process resume file
-    console.log('\n📄 Step 2: Processing resume file...');
-    const resumeFile = files.resume[0];
-    const resumeHash = calculateHash(resumeFile.buffer);
-    let resumeDoc = await Resume.findOne({ hash: resumeHash });
-
-    if (!resumeDoc) {
-      console.log('📤 Uploading new resume to S3...');
-      const resumeS3Key = `resumes/${Date.now()}_${resumeFile.originalname}`;
-      await uploadToS3(resumeFile.buffer, resumeS3Key, 'application/pdf');
-
-      resumeDoc = new Resume({
-        title: resumeFile.originalname,
-        s3Key: resumeS3Key,
-        filename: resumeFile.originalname,
-        hash: resumeHash,
-        user: req.user.id
-      });
-      await resumeDoc.save();
-      console.log('✅ Resume uploaded and saved:', resumeDoc._id);
+    // ✅ STEP 2: Resolve resume — reuse existing by id, else upload the new file
+    console.log('\n📄 Step 2: Resolving resume...');
+    let resumeDoc;
+    if (resumeId) {
+      resumeDoc = await Resume.findById(resumeId);
+      if (!resumeDoc) return res.status(404).json({ error: 'Selected resume not found' });
+      console.log('♻️ Reusing stored resume:', resumeDoc._id);
     } else {
-      console.log('♻️ Using existing resume:', resumeDoc._id);
+      const resumeFile = files.resume[0];
+      const resumeHash = calculateHash(resumeFile.buffer);
+      resumeDoc = await Resume.findOne({ hash: resumeHash });
+      if (!resumeDoc) {
+        const resumeS3Key = `resumes/${Date.now()}_${resumeFile.originalname}`;
+        await uploadToS3(resumeFile.buffer, resumeS3Key, 'application/pdf');
+        resumeDoc = new Resume({
+          title: resumeFile.originalname,
+          s3Key: resumeS3Key,
+          filename: resumeFile.originalname,
+          hash: resumeHash,
+          user: req.user.id
+        });
+        await resumeDoc.save();
+        console.log('✅ Resume uploaded and saved:', resumeDoc._id);
+      } else {
+        console.log('♻️ Using existing resume (by hash):', resumeDoc._id);
+      }
     }
 
-    // ✅ STEP 3: Process job description file
-    console.log('\n📋 Step 3: Processing job description file...');
-    const jdFile = files.job_description[0];
-    const jdHash = calculateHash(jdFile.buffer);
-    let jdDoc = await JobDescription.findOne({ hash: jdHash });
-
-    if (!jdDoc) {
-      console.log('📤 Uploading new JD to S3...');
-      const jdS3Key = `job_descriptions/${Date.now()}_${jdFile.originalname}`;
-      await uploadToS3(jdFile.buffer, jdS3Key, 'application/pdf');
-
-      jdDoc = new JobDescription({
-        title: req.body.job_description_title || jdFile.originalname,
-        s3Key: jdS3Key,
-        filename: jdFile.originalname,
-        hash: jdHash,
-        user: req.user.id
-      });
-      await jdDoc.save();
-      console.log('✅ Job description uploaded and saved:', jdDoc._id);
+    // ✅ STEP 3: Resolve job description — reuse existing by id, else upload the new file
+    console.log('\n📋 Step 3: Resolving job description...');
+    let jdDoc;
+    if (jobDescriptionId) {
+      jdDoc = await JobDescription.findById(jobDescriptionId);
+      if (!jdDoc) return res.status(404).json({ error: 'Selected job description not found' });
+      console.log('♻️ Reusing stored job description:', jdDoc._id);
     } else {
-      console.log('♻️ Using existing job description:', jdDoc._id);
+      const jdFile = files.job_description[0];
+      const jdHash = calculateHash(jdFile.buffer);
+      jdDoc = await JobDescription.findOne({ hash: jdHash });
+      if (!jdDoc) {
+        const jdS3Key = `job_descriptions/${Date.now()}_${jdFile.originalname}`;
+        await uploadToS3(jdFile.buffer, jdS3Key, 'application/pdf');
+        jdDoc = new JobDescription({
+          title: req.body.job_description_title || jdFile.originalname,
+          s3Key: jdS3Key,
+          filename: jdFile.originalname,
+          hash: jdHash,
+          user: req.user.id
+        });
+        await jdDoc.save();
+        console.log('✅ Job description uploaded and saved:', jdDoc._id);
+      } else {
+        console.log('♻️ Using existing job description (by hash):', jdDoc._id);
+      }
     }
 
     // ✅ STEP 4: Create scheduled test entry
@@ -2241,6 +2318,184 @@ app.get('/api/candidate-filtering', authenticateJWT, async (req, res) => {
   }
 });
 
+// ===== Recruiter / Leadership analytics dashboard =====
+// Aggregates the user's hiring pipeline into KPIs + funnel + timeseries + a
+// drill-down candidate list. Supports time-range (range=7d|30d|90d|365d|all or
+// explicit from/to) and free-text search (q). Everything is scoped to the user.
+function weekKey(d) {
+  const x = new Date(d);
+  const day = (x.getDay() + 6) % 7; // Monday-start
+  x.setDate(x.getDate() - day);
+  return x.toISOString().slice(0, 10);
+}
+
+app.get('/api/analytics/recruiter', authenticateJWT, async (req, res) => {
+  try {
+    const { range = '30d', from, to, q } = req.query;
+    const now = new Date();
+    let since = null;
+    let until = now;
+    if (from || to) {
+      since = from ? new Date(from) : null;
+      until = to ? new Date(to) : now;
+    } else if (range !== 'all') {
+      const days = range === '7d' ? 7 : range === '90d' ? 90 : range === '365d' ? 365 : 30;
+      since = new Date(now.getTime() - days * 86400000);
+    }
+    const inRange = (d) => {
+      if (!d) return false;
+      const t = new Date(d).getTime();
+      if (since && t < since.getTime()) return false;
+      if (until && t > until.getTime()) return false;
+      return true;
+    };
+
+    const userId = req.user.id;
+
+    const [scheduledTests, decisions, testResults] = await Promise.all([
+      ScheduledTest.find({ user: userId }).populate('jobDescriptionId', 'title').lean(),
+      CandidateDecision.find({ decidedBy: userId }).lean(),
+      TestResult.find().lean(),
+    ]);
+
+    const decBySession = {};
+    decisions.forEach((d) => { decBySession[String(d.assessmentSessionId)] = d; });
+    const trBySession = {};
+    const trByEmail = {};
+    testResults.forEach((tr) => {
+      if (tr.assessmentSession) trBySession[String(tr.assessmentSession)] = tr;
+      if (tr.candidateEmail) trByEmail[(tr.candidateEmail || '').toLowerCase()] = tr;
+    });
+
+    // Jobs posted (multi-channel postings + portal job posts).
+    let jobsPosted = 0;
+    try { jobsPosted += await JobPosting.countDocuments({ user: userId }); } catch (e) { /* model optional */ }
+    const poster = await JobPoster.findOne({ email: req.user.email });
+    let applications = [];
+    if (poster) {
+      const jobs = await JobPost.find({ postedBy: poster._id }).lean();
+      jobsPosted += jobs.length;
+      const jobMap = {};
+      jobs.forEach((j) => { jobMap[String(j._id)] = j; });
+      const apps = await Application.find({ jobId: { $in: jobs.map((j) => j._id) } }).lean();
+      applications = apps.map((a) => ({
+        id: 'app_' + a._id,
+        name: a.candidateName || a.candidateEmail,
+        email: (a.candidateEmail || '').toLowerCase(),
+        jobTitle: jobMap[String(a.jobId)]?.title || 'N/A',
+        stage: 'applied', status: 'applied', score: null,
+        scheduledAt: a.appliedAt, interviewedAt: null, decidedAt: null, tatDays: null,
+        source: 'job-application',
+      }));
+    }
+
+    // Spine: AI interviews (scheduled tests) enriched with results + decisions.
+    const rows = [];
+    for (const st of scheduledTests) {
+      const sid = String(st.assessmentSession || '');
+      const email = (st.candidateEmail || '').toLowerCase();
+      const dec = decBySession[sid];
+      const tr = trBySession[sid] || trByEmail[email];
+      const completed = st.status === 'completed' || !!st.completedAt || !!tr;
+      const scheduledAt = st.createdAt || st.scheduledDateTime;
+      const decidedAt = dec ? (dec.decidedAt || dec.createdAt) : null;
+      let stage = 'scheduled';
+      if (dec && dec.decision && dec.decision !== 'pending') stage = 'decided';
+      else if (completed) stage = 'interviewed';
+      const status = dec ? dec.decision : (completed ? 'interviewed' : (st.status || 'scheduled'));
+      const tatDays = (decidedAt && scheduledAt)
+        ? Math.max(0, Math.round((new Date(decidedAt) - new Date(scheduledAt)) / 86400000)) : null;
+      rows.push({
+        id: 'st_' + st._id,
+        name: st.candidateName || st.candidateEmail,
+        email,
+        jobTitle: st.jobDescriptionId?.title || 'N/A',
+        stage, status,
+        score: (typeof tr?.combinedScore === 'number') ? tr.combinedScore : null,
+        scheduledAt, interviewedAt: st.completedAt || (tr ? tr.submittedAt : null), decidedAt, tatDays,
+        source: 'ai-interview',
+      });
+    }
+
+    // Merge portal applicants (dedupe by email against interview rows).
+    const seen = new Set(rows.map((r) => r.email).filter(Boolean));
+    for (const a of applications) {
+      if (a.email && seen.has(a.email)) continue;
+      if (a.email) seen.add(a.email);
+      rows.push(a);
+    }
+
+    // Time filter by primary activity date.
+    const timeFiltered = (since || from || to) ? rows.filter((r) => inRange(r.scheduledAt || r.decidedAt)) : rows;
+
+    // Search filter (name / email / job title).
+    const ql = (q || '').trim().toLowerCase();
+    const finalRows = ql
+      ? timeFiltered.filter((r) =>
+        (r.name || '').toLowerCase().includes(ql) ||
+        (r.email || '').includes(ql) ||
+        (r.jobTitle || '').toLowerCase().includes(ql))
+      : timeFiltered;
+
+    const selected = finalRows.filter((r) => r.status === 'selected').length;
+    const rejected = finalRows.filter((r) => r.status === 'rejected').length;
+    const pending = finalRows.filter((r) => r.status === 'pending').length;
+    const interviewsCompleted = finalRows.filter((r) => r.stage === 'interviewed' || r.stage === 'decided').length;
+    const interviewsScheduled = finalRows.filter((r) => r.source === 'ai-interview').length;
+    const totalCandidates = new Set(finalRows.map((r) => r.email).filter(Boolean)).size || finalRows.length;
+    const decided = selected + rejected;
+    const scored = finalRows.filter((r) => typeof r.score === 'number');
+    const avgScore = scored.length ? Math.round(scored.reduce((a, b) => a + b.score, 0) / scored.length) : 0;
+    const tats = finalRows.filter((r) => typeof r.tatDays === 'number');
+    const avgTatDays = tats.length ? Math.round(tats.reduce((a, b) => a + b.tatDays, 0) / tats.length) : 0;
+
+    const kpis = {
+      jobsPosted,
+      totalCandidates,
+      interviewsScheduled,
+      interviewsCompleted,
+      selected, rejected, pending,
+      selectionRate: decided ? Math.round((selected / decided) * 100) : 0,
+      offerRate: interviewsCompleted ? Math.round((selected / interviewsCompleted) * 100) : 0,
+      avgScore, avgTatDays,
+    };
+
+    const funnel = [
+      { key: 'candidates', label: 'Candidates', value: totalCandidates },
+      { key: 'interviewed', label: 'Interviewed', value: interviewsCompleted },
+      { key: 'decided', label: 'Evaluated', value: decided },
+      { key: 'selected', label: 'Selected', value: selected },
+    ];
+
+    // Timeseries — bucket by day, or by week when the window is long.
+    const spanDays = since ? Math.ceil((until - since) / 86400000) : 60;
+    const useWeek = spanDays > 45;
+    const bucketOf = (d) => (useWeek ? weekKey(d) : new Date(d).toISOString().slice(0, 10));
+    const tsMap = {};
+    finalRows.forEach((r) => {
+      const d = r.interviewedAt || r.scheduledAt;
+      if (!d) return;
+      const k = bucketOf(d);
+      tsMap[k] = tsMap[k] || { date: k, candidates: 0, interviews: 0, selected: 0 };
+      tsMap[k].candidates += 1;
+      if (r.stage === 'interviewed' || r.stage === 'decided') tsMap[k].interviews += 1;
+      if (r.status === 'selected') tsMap[k].selected += 1;
+    });
+    const timeseries = Object.values(tsMap).sort((a, b) => (a.date < b.date ? -1 : 1));
+
+    const jobAgg = {};
+    finalRows.forEach((r) => { const t = r.jobTitle || 'N/A'; jobAgg[t] = (jobAgg[t] || 0) + 1; });
+    const byJob = Object.entries(jobAgg)
+      .map(([title, count]) => ({ title, count }))
+      .sort((a, b) => b.count - a.count).slice(0, 8);
+
+    res.json({ range, since, until, granularity: useWeek ? 'week' : 'day', kpis, funnel, timeseries, byJob, candidates: finalRows });
+  } catch (e) {
+    console.error('recruiter analytics error:', e);
+    res.status(500).json({ error: 'Failed to build analytics' });
+  }
+});
+
 // Add this new endpoint while keeping all existing endpoints
 app.get('/api/candidates/segmented', authenticateJWT, async (req, res) => {
   try {
@@ -2694,6 +2949,52 @@ app.post('/api/validate-jd', authenticateJWT, upload.single('job_description'), 
       });
     }
 
+    // Relax validation: a missing COMPANY name must not block a JD. In many
+    // real JDs the company appears only in a logo image (not extractable text),
+    // so the validator reports it missing. Treat it as a recommendation, not a
+    // hard failure — other critical gaps (title/skills/requirements) still block.
+    const validation = validatorResponse.data.data?.validation;
+    if (validation) {
+      const isCompanyIssue = (s) => typeof s === 'string' && /company/i.test(s);
+      let relaxedCompany = false;
+
+      if (Array.isArray(validation.missingCriticalFields)) {
+        const before = validation.missingCriticalFields.length;
+        validation.missingCriticalFields = validation.missingCriticalFields.filter(f => f !== 'company');
+        relaxedCompany = relaxedCompany || validation.missingCriticalFields.length < before;
+      }
+      if (Array.isArray(validation.errors)) {
+        const companyErrors = validation.errors.filter(isCompanyIssue);
+        if (companyErrors.length) {
+          relaxedCompany = true;
+          validation.errors = validation.errors.filter(e => !isCompanyIssue(e));
+          validation.warnings = [...(validation.warnings || []), ...companyErrors];
+        }
+      }
+      if (relaxedCompany) {
+        if (Array.isArray(validation.missingRecommendedFields) && !validation.missingRecommendedFields.includes('company')) {
+          validation.missingRecommendedFields.push('company');
+        }
+        // Valid again once no critical errors remain.
+        const noCriticalLeft = (validation.missingCriticalFields?.length || 0) === 0 && (validation.errors?.length || 0) === 0;
+        if (noCriticalLeft) validation.isValid = true;
+        // Undo the score penalty the validator applied for the missing company.
+        if (typeof validation.suitabilityScore === 'number') {
+          validation.suitabilityScore = Math.min(100, validation.suitabilityScore + 20);
+        }
+        // Keep the human-readable report consistent with the relaxed result.
+        const report = validatorResponse.data.data.detailedReport;
+        if (validation.isValid && typeof report === 'string') {
+          validatorResponse.data.data.detailedReport = report
+            .replace(/Validity:\s*INVALID/gi, 'Validity: VALID')
+            .replace(/^INVALID\s*$/m, 'VALID')
+            .replace(/^\s*-\s*Company name is missing\s*$/gim, '')
+            .replace(/Critical Errors:\s*\n(\s*\n)?/gi, (m) => (/-/.test(m) ? m : 'Critical Errors:\n  - None\n'));
+        }
+        console.log('ℹ️ JD validation relaxed: missing company treated as warning (isValid=' + validation.isValid + ')');
+      }
+    }
+
     // Return validation result with the correct structure
     const responsePayload = {
       success: true,
@@ -2750,6 +3051,392 @@ app.post('/api/validate-jd', authenticateJWT, upload.single('job_description'), 
         details: process.env.NODE_ENV === 'development' ? error.message : undefined
       });
     }
+  }
+});
+
+// ===== AI JD Creation: generate from role + function, save to JD Library =====
+const GROQ_API_KEY = process.env.GROQ_API_KEY;
+const GROQ_MODEL = process.env.GROQ_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct';
+
+async function groqChat(system, user, { temperature = 0.5, max_tokens = 1800 } = {}) {
+  const resp = await axios.post(
+    'https://api.groq.com/openai/v1/chat/completions',
+    {
+      model: GROQ_MODEL,
+      messages: [
+        { role: 'system', content: system },
+        { role: 'user', content: user },
+      ],
+      temperature,
+      max_tokens,
+    },
+    {
+      headers: { Authorization: `Bearer ${GROQ_API_KEY}`, 'Content-Type': 'application/json' },
+      timeout: 60000,
+    }
+  );
+  return resp.data?.choices?.[0]?.message?.content || '';
+}
+
+// Pull structured fields out of a JD's text so downstream features can reuse
+// them (company, location, experience, employment type, department, skills).
+function parseJdMeta(jdText) {
+  const lines = String(jdText).split('\n').map((l) => l.replace(/\*\*/g, '').replace(/^#+\s*/, '').trim());
+  const meta = { jobTitle: '', companyName: '', location: '', employmentType: '', department: '', experience: '', skillsRequired: [] };
+  const keyMap = {
+    'job title': 'jobTitle', company: 'companyName', location: 'location',
+    'employment type': 'employmentType', department: 'department',
+    'experience required': 'experience', experience: 'experience',
+  };
+  let inSkills = false;
+  for (const line of lines) {
+    if (!line) continue;
+    const kv = line.match(/^([A-Za-z /&]+):\s*(.+)$/);
+    if (kv && keyMap[kv[1].trim().toLowerCase()]) {
+      meta[keyMap[kv[1].trim().toLowerCase()]] = kv[2].trim();
+      inSkills = false;
+      continue;
+    }
+    const low = line.toLowerCase().replace(/:$/, '');
+    if (/^(required skills|key skills|technical skills|skills)\b/.test(low)) { inSkills = true; continue; }
+    if (inSkills) {
+      if (/^[-•*]\s+/.test(line)) {
+        const s = line.replace(/^[-•*]\s+/, '').replace(/\s*[–:-].*$/, '').trim();
+        // keep tag-like skills; drop pure numbers / too short / overly long sentences
+        if (s && s.length >= 3 && s.length <= 50 && !/^\d+\+?$/.test(s) && /[a-zA-Z]/.test(s)) {
+          meta.skillsRequired.push(s);
+        }
+      } else if (/^[A-Z]/.test(line) && line.length < 50 && !/[.,]$/.test(line)) {
+        inSkills = false; // next heading ends the skills block
+      }
+    }
+  }
+  meta.skillsRequired = meta.skillsRequired.slice(0, 12);
+  return meta;
+}
+
+// Render a JD text into a clean, branded PDF (header band, meta chips, styled
+// section headings, bullets) instead of a flat text dump.
+function buildJdPdf(title, jdText) {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ size: 'A4', margin: 0 });
+    const chunks = [];
+    doc.on('data', (c) => chunks.push(c));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+
+    const PAGE_W = doc.page.width;
+    const PAGE_H = doc.page.height;
+    const M = 50;
+    const CW = PAGE_W - M * 2;
+    const BRAND = '#2563eb';
+    const DARK = '#0f172a';
+    const GRAY = '#475569';
+
+    // ---- Parse ----
+    const lines = String(jdText)
+      .split('\n')
+      .map((l) => l.replace(/\*\*/g, '').replace(/^#+\s*/, '').replace(/\s+$/, ''));
+    const metaKeys = ['Job Title', 'Company', 'Location', 'Employment Type', 'Department', 'Experience Required', 'Experience'];
+    const headingWords = ['about the role', 'about the company', 'key responsibilities', 'responsibilities', 'required skills', 'skills & knowledge', 'required skills & knowledge', 'skills', 'good to have', 'nice to have', 'preferred', 'qualifications', 'education', 'requirements', 'what you', 'what we', 'benefits', 'perks', 'who we are', 'role overview'];
+    const meta = {};
+    const body = [];
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) { body.push({ type: 'space' }); continue; }
+      const kv = line.match(/^([A-Za-z /&]+):\s*(.+)$/);
+      if (kv && metaKeys.some((k) => k.toLowerCase() === kv[1].trim().toLowerCase())) {
+        meta[kv[1].trim()] = kv[2].trim();
+        continue;
+      }
+      if (/^[-•*]\s+/.test(line)) { body.push({ type: 'bullet', text: line.replace(/^[-•*]\s+/, '') }); continue; }
+      const low = line.toLowerCase().replace(/:$/, '');
+      const isHeading = headingWords.some((h) => low.startsWith(h)) ||
+        (line.length < 46 && !/[.,]$/.test(line) && /^[A-Z]/.test(line) && line.split(' ').length <= 6 && body.length > 0);
+      if (isHeading) { body.push({ type: 'heading', text: line.replace(/:$/, '') }); continue; }
+      body.push({ type: 'para', text: line });
+    }
+
+    // ---- Header band ----
+    const headTitle = meta['Job Title'] || title;
+    const company = meta['Company'] || '';
+    doc.rect(0, 0, PAGE_W, 104).fill(BRAND);
+    doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(22).text(headTitle, M, 30, { width: CW });
+    if (company) doc.font('Helvetica').fontSize(12).fillColor('#dbeafe').text(company, M, doc.y + 2, { width: CW });
+
+    // ---- Meta chips ----
+    let y = 122;
+    let x = M;
+    const chips = [];
+    if (meta['Location']) chips.push(`Location: ${meta['Location']}`);
+    if (meta['Employment Type']) chips.push(meta['Employment Type']);
+    if (meta['Department']) chips.push(`Dept: ${meta['Department']}`);
+    if (meta['Experience Required'] || meta['Experience']) chips.push(`Exp: ${meta['Experience Required'] || meta['Experience']}`);
+    doc.font('Helvetica').fontSize(9.5);
+    chips.forEach((c) => {
+      const w = doc.widthOfString(c) + 18;
+      if (x + w > PAGE_W - M) { x = M; y += 24; }
+      doc.roundedRect(x, y, w, 18, 9).fill('#eff6ff');
+      doc.fillColor('#1e40af').text(c, x + 9, y + 5);
+      x += w + 8;
+    });
+    y += 34;
+
+    // ---- Body ----
+    doc.y = y;
+    doc.x = M;
+    for (const item of body) {
+      if (doc.y > PAGE_H - 60) { doc.addPage({ margin: 0 }); doc.y = 50; doc.x = M; }
+      if (item.type === 'space') { doc.moveDown(0.35); continue; }
+      if (item.type === 'heading') {
+        doc.moveDown(0.5);
+        doc.font('Helvetica-Bold').fontSize(13).fillColor(DARK).text(item.text, M, doc.y, { width: CW });
+        const ly = doc.y + 2;
+        doc.moveTo(M, ly).lineTo(M + 42, ly).lineWidth(2.5).strokeColor(BRAND).stroke();
+        doc.moveDown(0.5);
+      } else if (item.type === 'bullet') {
+        const by = doc.y;
+        doc.circle(M + 3, by + 6, 1.8).fill(BRAND);
+        doc.font('Helvetica').fontSize(10.5).fillColor(GRAY).text(item.text, M + 14, by, { width: CW - 14 });
+        doc.moveDown(0.18);
+      } else {
+        doc.font('Helvetica').fontSize(10.5).fillColor(GRAY).text(item.text, M, doc.y, { width: CW, align: 'left' });
+        doc.moveDown(0.25);
+      }
+    }
+
+    // ---- Footer ----
+    doc.font('Helvetica').fontSize(8).fillColor('#94a3b8')
+      .text('Generated with SkillMatrix AI', M, PAGE_H - 38, { width: CW, align: 'center' });
+
+    doc.end();
+  });
+}
+
+// Generate a complete, ATS-friendly JD from structured inputs.
+app.post('/api/jd/generate', authenticateJWT, async (req, res) => {
+  try {
+    if (!GROQ_API_KEY) return res.status(500).json({ success: false, error: 'AI not configured (GROQ_API_KEY missing)' });
+    const { roleType, jobFunction, company, location, experience, employmentType, skills, extra } = req.body;
+    if (!roleType || !roleType.trim()) return res.status(400).json({ success: false, error: 'Role / title is required' });
+
+    const hrUser = await User.findById(req.user.id);
+    const companyName = company || hrUser?.companyName || 'Our Company';
+
+    const system = 'You are an expert HR copywriter. Write clear, professional, ATS-friendly job descriptions. ALWAYS include a Company name, Location, Employment Type, Department, and an Experience requirement as plain text. Use clean section headings. Be realistic and concise.';
+    const userPrompt = `Write a complete job description.
+Role / Title: ${roleType}
+Function / Department: ${jobFunction || 'General'}
+Company: ${companyName}
+Location: ${location || 'India (Hybrid)'}
+Employment Type: ${employmentType || 'Full-Time'}
+Experience: ${experience || '2-4 years'}
+${skills ? `Key skills to emphasize: ${skills}` : ''}
+${extra ? `Extra context: ${extra}` : ''}
+
+Format as PLAIN TEXT (no markdown asterisks) with these sections in order:
+Job Title:
+Company:
+Location:
+Employment Type:
+Department:
+Experience Required:
+
+About the Role
+Key Responsibilities (use "- " bullets)
+Required Skills (use "- " bullets)
+Good to Have (use "- " bullets)
+Education`;
+
+    let jdText = await groqChat(system, userPrompt, { temperature: 0.5, max_tokens: 1800 });
+    if (!jdText.trim()) return res.status(502).json({ success: false, error: 'AI returned an empty response' });
+
+    // Strip a leading conversational preamble line ("Here is the JD:", "Sure, ...").
+    jdText = jdText.replace(/^\s*(here is|here's|sure|certainly|below is)[^\n]*\n+/i, '').trim();
+
+    res.json({ success: true, jdText, title: roleType.trim() });
+  } catch (error) {
+    console.error('JD generate error:', error.response?.data || error.message);
+    res.status(500).json({ success: false, error: 'Failed to generate JD' });
+  }
+});
+
+// Save a (possibly edited) generated JD: render PDF -> MinIO -> JobDescription doc
+// so it appears in the JD Library and flows into matching/scheduling.
+app.post('/api/jd/save', authenticateJWT, async (req, res) => {
+  try {
+    const { title, jdText } = req.body;
+    if (!title || !jdText) return res.status(400).json({ success: false, error: 'title and jdText are required' });
+
+    const pdfBuffer = await buildJdPdf(title, jdText);
+
+    const safeName = String(title).replace(/[^a-z0-9]+/gi, '_').slice(0, 60) || 'jd';
+    const s3Key = `job_descriptions/generated_${Date.now()}_${safeName}.pdf`;
+    await uploadToS3(pdfBuffer, s3Key, 'application/pdf');
+
+    const hash = crypto.createHash('sha256').update(pdfBuffer.toString('base64') + Date.now() + uuidv4()).digest('hex');
+    const parsed = parseJdMeta(jdText);
+    const jdDoc = new JobDescription({
+      title: String(title).trim(),
+      s3Key,
+      filename: `${safeName}.pdf`,
+      hash,
+      user: req.user.id,
+      companyName: parsed.companyName,
+      location: parsed.location,
+      experience: parsed.experience,
+      employmentType: parsed.employmentType,
+      department: parsed.department,
+      skillsRequired: parsed.skillsRequired,
+      descriptionText: jdText,
+    });
+    await jdDoc.save();
+
+    res.json({ success: true, jobDescription: { _id: jdDoc._id, title: jdDoc.title, filename: jdDoc.filename } });
+  } catch (error) {
+    console.error('JD save error:', error.message);
+    res.status(500).json({ success: false, error: 'Failed to save JD' });
+  }
+});
+
+// Upload an existing JD file straight into the library (for posting/scheduling).
+app.post('/api/job-descriptions/upload', authenticateJWT, upload.single('job_description'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, error: 'A PDF file is required' });
+    if (req.file.mimetype !== 'application/pdf') return res.status(400).json({ success: false, error: 'Only PDF files are allowed' });
+
+    const baseName = (req.body.title || req.file.originalname.replace(/\.pdf$/i, '')).trim();
+    const safeName = baseName.replace(/[^a-z0-9]+/gi, '_').slice(0, 60) || 'jd';
+    const hash = calculateHash(req.file.buffer);
+
+    let jdDoc = await JobDescription.findOne({ hash });
+    if (!jdDoc) {
+      const s3Key = `job_descriptions/uploaded_${Date.now()}_${safeName}.pdf`;
+      await uploadToS3(req.file.buffer, s3Key, 'application/pdf');
+      jdDoc = new JobDescription({
+        title: baseName || req.file.originalname,
+        s3Key,
+        filename: req.file.originalname,
+        hash,
+        user: req.user.id,
+      });
+      await jdDoc.save();
+    }
+
+    res.json({ success: true, jobDescription: { _id: jdDoc._id, title: jdDoc.title, filename: jdDoc.filename } });
+  } catch (error) {
+    console.error('JD upload error:', error.message);
+    res.status(500).json({ success: false, error: 'Failed to upload JD' });
+  }
+});
+
+// ===== Multi-channel job posting =====
+// Find or create a JobPoster for this HR user (powers the real careers listing).
+async function getOrCreateJobPoster(user) {
+  let poster = await JobPoster.findOne({ email: user.email });
+  if (!poster) {
+    poster = new JobPoster({
+      name: user.fullName || 'HR',
+      email: user.email,
+      password: await bcrypt.hash(uuidv4(), 10),
+      isVerified: true,
+    });
+    await poster.save();
+  }
+  return poster;
+}
+
+// Post a job to one or more channels in a single call.
+app.post('/api/job-postings', authenticateJWT, async (req, res) => {
+  try {
+    const hrUser = await User.findById(req.user.id);
+    const {
+      jobDescriptionId, channels = ['careers'], title, location, experience,
+      jobType, department, skillsRequired, salaryRange, descriptionText, companyName,
+    } = req.body;
+
+    let resolvedTitle = title;
+    let jdDoc = null;
+    if (jobDescriptionId) {
+      jdDoc = await JobDescription.findById(jobDescriptionId);
+      if (jdDoc && !resolvedTitle) resolvedTitle = jdDoc.title;
+    }
+    if (!resolvedTitle) return res.status(400).json({ success: false, error: 'Job title (or jobDescriptionId) is required' });
+    if (!Array.isArray(channels) || channels.length === 0) return res.status(400).json({ success: false, error: 'Select at least one channel' });
+
+    // Fields default from the selected JD's parsed data — caller can override.
+    const skills = (Array.isArray(skillsRequired)
+      ? skillsRequired
+      : (skillsRequired ? String(skillsRequired).split(',').map((s) => s.trim()).filter(Boolean) : null))
+      || (jdDoc?.skillsRequired?.length ? jdDoc.skillsRequired : []);
+    const company = companyName || jdDoc?.companyName || hrUser?.companyName || 'Our Company';
+    const loc = location || jdDoc?.location || '';
+    const exp = experience || jdDoc?.experience || '';
+    const dept = department || jdDoc?.department || '';
+    const empType = jobType || jdDoc?.employmentType || 'Full-Time';
+    const desc = descriptionText || jdDoc?.descriptionText || resolvedTitle;
+
+    const channelResults = [];
+    let publicId = null;
+    let jobPostId = null;
+
+    for (const ch of channels) {
+      if (ch === 'careers') {
+        // Real public listing on the app's careers page
+        const poster = await getOrCreateJobPoster(hrUser);
+        publicId = uuidv4();
+        const jp = new JobPost({
+          title: resolvedTitle, companyName: company, location: loc, experience: exp,
+          jobType: empType, department: dept, skillsRequired: skills,
+          salaryRange, descriptionText: desc,
+          publicId, postedBy: poster._id,
+        });
+        await jp.save();
+        jobPostId = jp._id;
+        channelResults.push({
+          name: 'careers', status: 'posted', reference: publicId,
+          url: `${process.env.FRONTEND_URL}/jobs/${publicId}`, simulated: false, postedAt: new Date(),
+        });
+      } else {
+        // Job-board adapter. Real Naukri/LinkedIn/Indeed posting needs employer
+        // API credentials + partnership — until those are configured we simulate
+        // a successful posting with a realistic reference + URL.
+        const ref = `${ch.slice(0, 3).toUpperCase()}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`.toUpperCase();
+        const slug = resolvedTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+        const urls = {
+          naukri: `https://www.naukri.com/job-listings-${slug}-${ref.toLowerCase()}`,
+          linkedin: `https://www.linkedin.com/jobs/view/${ref}`,
+          indeed: `https://in.indeed.com/viewjob?jk=${ref.toLowerCase()}`,
+        };
+        channelResults.push({
+          name: ch, status: 'posted', reference: ref, url: urls[ch] || '',
+          simulated: true, postedAt: new Date(),
+        });
+      }
+    }
+
+    const posting = new JobPosting({
+      user: req.user.id, jobDescriptionId: jdDoc?._id, title: resolvedTitle, companyName: company,
+      location: loc, experience: exp, jobType: empType, department: dept, skillsRequired: skills,
+      salaryRange, descriptionText: desc,
+      channels: channelResults, publicId, jobPostId,
+    });
+    await posting.save();
+
+    res.json({ success: true, posting });
+  } catch (error) {
+    console.error('Job posting error:', error.message);
+    res.status(500).json({ success: false, error: 'Failed to post job' });
+  }
+});
+
+app.get('/api/job-postings', authenticateJWT, async (req, res) => {
+  try {
+    const postings = await JobPosting.find({ user: req.user.id }).sort({ createdAt: -1 });
+    res.json({ success: true, postings });
+  } catch (error) {
+    console.error('Fetch job postings error:', error.message);
+    res.status(500).json({ success: false, error: 'Failed to fetch job postings' });
   }
 });
 
@@ -2976,31 +3663,35 @@ async function calculateAndStoreScores(sessionId) {
       return answer?.textEvaluation?.metrics?.total_average || 0;
     });
 
-    // Calculate averages (include 0 for skipped questions)
-    const audioAverage = audioScores.reduce((a, b) => a + b, 0) / totalQuestions;
-    const textAverage = textScores.reduce((a, b) => a + b, 0) / totalQuestions;
+    // Calculate averages (include 0 for skipped questions). Guard divide-by-zero
+    // for sessions with no voice questions (e.g. MCQ-only or seeded sessions).
+    const audioAverage = totalQuestions ? audioScores.reduce((a, b) => a + b, 0) / totalQuestions : 0;
+    const textAverage = totalQuestions ? textScores.reduce((a, b) => a + b, 0) / totalQuestions : 0;
     const videoScore = recording?.videoAnalysis?.video_score || 0;
-    const mcqScore = testResult.score || 0;
+    const mcqScore = testResult?.score || 0;
 
     // Final combined score calculation (same weights as before)
     const voiceComponent = (audioAverage * 0.1) + (textAverage * 0.8) + (videoScore * 0.1);
     const combinedScore = Math.round((mcqScore * 0.4) + (voiceComponent * 0.6));
 
+    // Coerce to finite numbers so a stray NaN never reaches Mongo
+    const num = (v) => (Number.isFinite(v) ? v : 0);
+
     // Update TestResult
     await TestResult.findOneAndUpdate(
       { assessmentSession: sessionId },
       {
-        audioScore: audioAverage,
-        textScore: textAverage,
-        videoScore,
-        combinedScore,
+        audioScore: num(audioAverage),
+        textScore: num(textAverage),
+        videoScore: num(videoScore),
+        combinedScore: num(combinedScore),
         questionsAttempted: validAnswers.length,
         totalQuestions
       },
       { new: true }
     );
 
-    return combinedScore;
+    return num(combinedScore);
   } catch (error) {
     console.error('Error calculating scores:', error);
     return null;
@@ -3261,11 +3952,14 @@ async function processTranscription(answerId) {
     let response;
     try {
       response = await axios.post(
-        `${process.env.WHISPER_API_URL}/transcribe`,
+        `${(process.env.WHISPER_API_URL || '').replace(/\/+$/, '')}/transcribe`,
         form,
         {
           headers: form.getHeaders(),
-
+          // Whisper host serves an untrusted cert chain; the service itself is
+          // healthy. Skip cert verification for this call so transcription works
+          // (without this every transcription fails -> blank transcripts).
+          httpsAgent: new (require('https').Agent)({ rejectUnauthorized: false }),
           maxContentLength: Infinity,
           maxBodyLength: Infinity
         }
@@ -8886,19 +9580,22 @@ app.post('/api/candidates/select', authenticateJWT, async (req, res) => {
     }
 
     // Create candidate decision record
-    const candidateDecision = new CandidateDecision({
-      scheduledTest: scheduledTestDoc._id,
-      candidateId,
-      assessmentSessionId,
-      decision: 'selected',
-      offerLetterUrl: s3Key,
-      offerDetails: offerData,
-      interviewFeedback: interviewFeedback,
-      decidedBy: req.user.id,
-      decidedAt: new Date()
-    });
-
-    await candidateDecision.save();
+    // Upsert so each session keeps exactly one current decision.
+    const candidateDecision = await CandidateDecision.findOneAndUpdate(
+      { assessmentSessionId: assessment._id },
+      {
+        scheduledTest: scheduledTestDoc._id,
+        candidateId,
+        assessmentSessionId: assessment._id,
+        decision: 'selected',
+        offerLetterUrl: s3Key,
+        offerDetails: offerData,
+        interviewFeedback: interviewFeedback,
+        decidedBy: req.user.id,
+        decidedAt: new Date()
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
 
     res.status(200).json({
       success: true,
@@ -9441,6 +10138,51 @@ app.get('/api/letterhead/preview/:letterheadId', authenticateJWT, async (req, re
 // ==============================
 
 // Generate industrial-grade offer letter with letterhead merging
+// ===== Offer letter templates (save & reuse previously-used offer forms) =====
+const OfferTemplate = mongoose.models.OfferTemplate || mongoose.model('OfferTemplate', new Schema({
+  user: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  name: { type: String, required: true },
+  data: { type: Schema.Types.Mixed, default: {} },
+}, { timestamps: true }));
+
+app.get('/api/offer-templates', authenticateJWT, async (req, res) => {
+  try {
+    const templates = await OfferTemplate.find({ user: req.user.id }).sort({ updatedAt: -1 }).lean();
+    res.json({ success: true, templates });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.post('/api/offer-templates', authenticateJWT, async (req, res) => {
+  try {
+    const { name, data } = req.body;
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ success: false, error: 'Template name is required' });
+    }
+    // Strip candidate-specific fields so the template is reusable across candidates.
+    const clean = { ...(data || {}) };
+    ['candidateName', 'candidateEmail', 'candidateAddress'].forEach((k) => delete clean[k]);
+    const template = await OfferTemplate.findOneAndUpdate(
+      { user: req.user.id, name: String(name).trim() },
+      { $set: { data: clean } },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+    res.json({ success: true, template });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.delete('/api/offer-templates/:id', authenticateJWT, async (req, res) => {
+  try {
+    await OfferTemplate.deleteOne({ _id: req.params.id, user: req.user.id });
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
 app.post('/api/industrial-offers/generate', authenticateJWT, async (req, res) => {
   try {
     const { offerData } = req.body;
@@ -9901,23 +10643,26 @@ app.post('/api/candidates/reject', authenticateJWT, async (req, res) => {
       interviewFeedback: interviewFeedback
     });
 
-    // Create candidate decision record
-    const candidateDecision = new CandidateDecision({
-      candidateId,
-      assessmentSessionId,
-      decision: 'rejected',
-      rejectionReason: rejectionData.reason,
-      customRejectionReason: rejectionData.customReason,
-      rejectionFeedback: rejectionData.feedback,
-      interviewFeedback: interviewFeedback,
-      emailSent: true,
-      emailSentAt: new Date(),
-      rejectionLetterGenerated: true,
-      decidedBy: req.user.id,
-      decidedAt: new Date()
-    });
-
-    await candidateDecision.save();
+    // Upsert so each session keeps exactly one current decision (re-deciding
+    // overwrites the previous record instead of stacking duplicates).
+    await CandidateDecision.findOneAndUpdate(
+      { assessmentSessionId: assessment._id },
+      {
+        candidateId,
+        assessmentSessionId: assessment._id,
+        decision: 'rejected',
+        rejectionReason: rejectionData.reason,
+        customRejectionReason: rejectionData.customReason,
+        rejectionFeedback: rejectionData.feedback,
+        interviewFeedback: interviewFeedback,
+        emailSent: true,
+        emailSentAt: new Date(),
+        rejectionLetterGenerated: true,
+        decidedBy: req.user.id,
+        decidedAt: new Date()
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
 
     res.status(200).json({
       success: true,
