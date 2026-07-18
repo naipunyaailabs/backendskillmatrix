@@ -255,7 +255,7 @@ async function generateAssessmentReport(sessionId, userId) {
     await waitForScores(sessionId);
 
     const [session, testResult, voiceAnswers] = await Promise.all([
-      SqlModels.SqlModels.AssessmentSession.findByPk(sessionId),
+      SqlModels.AssessmentSession.findByPk(sessionId),
       SqlModels.TestResult.findOne({ where: { assessmentSessionId: sessionId } }),
       SqlModels.VoiceAnswer.findAll({ where: { assessmentSessionId: sessionId } }),
     ]);
@@ -414,7 +414,7 @@ async function generateAssessmentReport(sessionId, userId) {
           const filename = `report_${sessionId}_${Date.now()}.pdf`;
           const s3Key = `reports/${filename}`;
           await uploadToS3(pdfBuffer, s3Key, 'application/pdf');
-          const report = await SqlModels.Report.create({ assessmentSession: sessionId, s3Key, filename, user: userId });
+          const report = await SqlModels.Report.create({ assessmentSessionId: sessionId, s3Key, filename, userId });
           await sendReportToHR(sessionId, userId, s3Key);
           resolve({ s3Key, filename, reportId: report.id });
         } catch (err) {
@@ -3057,7 +3057,7 @@ async function calculateAndStoreScores(sessionId) {
       SqlModels.TestResult.findOne({ where: { assessmentSessionId: sessionId } })
     ]);
 
-    const session = await SqlModels.SqlModels.AssessmentSession.findByPk(sessionId);
+    const session = await SqlModels.AssessmentSession.findByPk(sessionId);
     const totalQuestions = session.voiceQuestions?.length || 0;
 
     const validAnswers = answers.filter(a => a.valid &&
@@ -3567,7 +3567,7 @@ async function activateScheduledTests() {
         let session;
         if (scheduledTest.assessmentSessionId) {
           console.log(`📝 Using existing AssessmentSession: ${scheduledTest.assessmentSessionId}`);
-          session = await SqlModels.SqlModels.AssessmentSession.findByPk(scheduledTest.assessmentSessionId);
+          session = await SqlModels.AssessmentSession.findByPk(scheduledTest.assessmentSessionId);
           if (!session) {
             console.log('⚠️ AssessmentSession not found, creating new one...');
             session = await SqlModels.AssessmentSession.create({
@@ -3679,7 +3679,7 @@ async function generateQuestionsForScheduledTest(scheduledTestId) {
     let assessmentSession;
     if (scheduledTest.assessmentSessionId) {
       console.log('📝 Updating existing AssessmentSession...');
-      assessmentSession = await SqlModels.SqlModels.AssessmentSession.findByPk(scheduledTest.assessmentSessionId);
+      assessmentSession = await SqlModels.AssessmentSession.findByPk(scheduledTest.assessmentSessionId);
       if (assessmentSession) {
         await assessmentSession.update({
           questions: mcqResponse.data.questions,
@@ -4491,7 +4491,7 @@ async function sendReportToHR(sessionId, userId, s3Key) {
   try {
     // Get session and user details
     const [session, user] = await Promise.all([
-      SqlModels.SqlModels.AssessmentSession.findByPk(sessionId),
+      SqlModels.AssessmentSession.findByPk(sessionId),
       SqlUser.findByPk(userId)
     ]);
 
@@ -5316,7 +5316,7 @@ app.get('/api/scheduled-tests/:id/details', authenticateJWT, async (req, res) =>
     // Populate assessment session with recording and voice answers
     let session = null;
     if (test.assessmentSessionId) {
-      session = await SqlModels.SqlModels.AssessmentSession.findByPk(test.assessmentSessionId, {
+      session = await SqlModels.AssessmentSession.findByPk(test.assessmentSessionId, {
         include: [
           { model: SqlModels.Recording, as: 'recording', attributes: ['videoPath', 'screenPath', 'videoAnalysis'] },
           { model: SqlModels.VoiceAnswer, as: 'voiceAnswers' }
@@ -6967,7 +6967,7 @@ app.post('/api/candidates/select', authenticateJWT, async (req, res) => {
 app.post('/api/offers/draft', authenticateJWT, async (req, res) => {
   try {
     const { candidateId, assessmentSessionId, template, offerData } = req.body;
-    const assessment = await SqlModels.SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
+    const assessment = await SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
     if (!assessment) {
       return res.status(404).json({ success: false, error: 'Assessment session not found' });
     }
@@ -7071,7 +7071,7 @@ app.post('/api/candidates/:candidateId/request-documents', authenticateJWT, asyn
     const { assessmentSessionId, documentTypes, customMessage, template } = req.body;
 
     // Get assessment session data
-    const assessment = await SqlModels.SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
+    const assessment = await SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
 
     if (!assessment) {
       return res.status(404).json({
@@ -7741,7 +7741,7 @@ app.post('/api/offers/finalize', authenticateJWT, async (req, res) => {
       return res.status(400).json({ success: false, error: 'editedHtml is required' });
     }
 
-    const assessment = await SqlModels.SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
+    const assessment = await SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
     if (!assessment) {
       return res.status(404).json({ success: false, error: 'Assessment session not found' });
     }
@@ -7986,7 +7986,7 @@ app.post('/api/candidates/reject', authenticateJWT, async (req, res) => {
     const { candidateId, assessmentSessionId, rejectionData, interviewFeedback } = req.body;
 
     // Get assessment session data
-    const assessment = await SqlModels.SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
+    const assessment = await SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
 
     if (!assessment) {
       return res.status(404).json({
