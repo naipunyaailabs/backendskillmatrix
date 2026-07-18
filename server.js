@@ -26,6 +26,8 @@ const rateLimit = require('express-rate-limit');
 const cookieParser = require('cookie-parser');
 const storageService = require('./services/storageService');
 const { GetObjectCommand } = storageService;
+const { computeCombinedScore } = require('./utils/scoring');
+const { relaxMissingCompanyValidation } = require('./utils/jdValidationRelax');
 
 const { exec } = require("child_process");
 const { Readable } = require('stream');
@@ -2524,42 +2526,11 @@ app.post('/api/validate-jd', authenticateJWT, upload.single('job_description'), 
     // hard failure — other critical gaps (title/skills/requirements) still block.
     const validation = validatorResponse.data.data?.validation;
     if (validation) {
-      const isCompanyIssue = (s) => typeof s === 'string' && /company/i.test(s);
-      let relaxedCompany = false;
-
-      if (Array.isArray(validation.missingCriticalFields)) {
-        const before = validation.missingCriticalFields.length;
-        validation.missingCriticalFields = validation.missingCriticalFields.filter(f => f !== 'company');
-        relaxedCompany = relaxedCompany || validation.missingCriticalFields.length < before;
-      }
-      if (Array.isArray(validation.errors)) {
-        const companyErrors = validation.errors.filter(isCompanyIssue);
-        if (companyErrors.length) {
-          relaxedCompany = true;
-          validation.errors = validation.errors.filter(e => !isCompanyIssue(e));
-          validation.warnings = [...(validation.warnings || []), ...companyErrors];
-        }
-      }
-      if (relaxedCompany) {
-        if (Array.isArray(validation.missingRecommendedFields) && !validation.missingRecommendedFields.includes('company')) {
-          validation.missingRecommendedFields.push('company');
-        }
-        // Valid again once no critical errors remain.
-        const noCriticalLeft = (validation.missingCriticalFields?.length || 0) === 0 && (validation.errors?.length || 0) === 0;
-        if (noCriticalLeft) validation.isValid = true;
-        // Undo the score penalty the validator applied for the missing company.
-        if (typeof validation.suitabilityScore === 'number') {
-          validation.suitabilityScore = Math.min(100, validation.suitabilityScore + 20);
-        }
-        // Keep the human-readable report consistent with the relaxed result.
-        const report = validatorResponse.data.data.detailedReport;
-        if (validation.isValid && typeof report === 'string') {
-          validatorResponse.data.data.detailedReport = report
-            .replace(/Validity:\s*INVALID/gi, 'Validity: VALID')
-            .replace(/^INVALID\s*$/m, 'VALID')
-            .replace(/^\s*-\s*Company name is missing\s*$/gim, '')
-            .replace(/Critical Errors:\s*\n(\s*\n)?/gi, (m) => (/-/.test(m) ? m : 'Critical Errors:\n  - None\n'));
-        }
+      const { detailedReport, relaxed } = relaxMissingCompanyValidation(
+        validation, validatorResponse.data.data.detailedReport
+      );
+      if (relaxed) {
+        validatorResponse.data.data.detailedReport = detailedReport;
         console.log('ℹ️ JD validation relaxed: missing company treated as warning (isValid=' + validation.isValid + ')');
       }
     }
@@ -3058,45 +3029,33 @@ async function calculateAndStoreScores(sessionId) {
     ]);
 
     const session = await SqlModels.AssessmentSession.findByPk(sessionId);
-    const totalQuestions = session.voiceQuestions?.length || 0;
+    const voiceQuestions = session.voiceQuestions || [];
+    const totalQuestions = voiceQuestions.length;
 
     const validAnswers = answers.filter(a => a.valid &&
       a.processingStatus === 'completed' &&
       a.audioAnalysis?.status === 'completed');
 
-    const audioScores = (session.voiceQuestions || []).map(q => {
-      const answer = answers.find(a => a.questionId === q.id);
-      return answer?.audioAnalysis?.grading?.['Total Score'] || 0;
-    });
-
-    const textScores = (session.voiceQuestions || []).map(q => {
-      const answer = answers.find(a => a.questionId === q.id);
-      return answer?.textEvaluation?.metrics?.total_average || 0;
-    });
-
-    const audioAverage = totalQuestions ? audioScores.reduce((a, b) => a + b, 0) / totalQuestions : 0;
-    const textAverage = totalQuestions ? textScores.reduce((a, b) => a + b, 0) / totalQuestions : 0;
-    const videoScore = recording?.videoAnalysis?.video_score || 0;
+    const videoScoreRaw = recording?.videoAnalysis?.video_score || 0;
     const mcqScore = testResult?.score || 0;
 
-    const voiceComponent = (audioAverage * 0.1) + (textAverage * 0.8) + (videoScore * 0.1);
-    const combinedScore = Math.round((mcqScore * 0.4) + (voiceComponent * 0.6));
-
-    const num = (v) => (Number.isFinite(v) ? v : 0);
+    const { audioAverage, textAverage, videoScore, combinedScore } = computeCombinedScore({
+      voiceQuestions, answers, videoScore: videoScoreRaw, mcqScore
+    });
 
     const existing = await SqlModels.TestResult.findOne({ where: { assessmentSessionId: sessionId } });
     if (existing) {
       await existing.update({
-        audioScore: num(audioAverage),
-        textScore: num(textAverage),
-        videoScore: num(videoScore),
-        combinedScore: num(combinedScore),
+        audioScore: audioAverage,
+        textScore: textAverage,
+        videoScore,
+        combinedScore,
         questionsAttempted: validAnswers.length,
         totalQuestions
       });
     }
 
-    return num(combinedScore);
+    return combinedScore;
   } catch (error) {
     console.error('Error calculating scores:', error);
     return null;

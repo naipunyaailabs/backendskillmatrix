@@ -6,6 +6,7 @@ const { v4: uuidv4 } = require('uuid');
 const { User, JobDescription } = require('../models/sequelize');
 const { calculateHash } = require('../utils/hash');
 const { uploadToS3, storageService } = require('../utils/storage');
+const { parseJdMeta } = require('../utils/jdMeta');
 
 exports.list = async (req, res, next) => {
   try {
@@ -133,35 +134,6 @@ async function groqChat(system, user, { temperature = 0.5, max_tokens = 1800 } =
     { headers: { Authorization: `Bearer ${GROQ_API_KEY}`, 'Content-Type': 'application/json' }, timeout: 60000 }
   );
   return resp.data?.choices?.[0]?.message?.content || '';
-}
-
-function parseJdMeta(jdText) {
-  const lines = String(jdText).split('\n').map((l) => l.replace(/\*\*/g, '').replace(/^#+\s*/, '').trim());
-  const meta = { jobTitle: '', companyName: '', location: '', employmentType: '', department: '', experience: '', skillsRequired: [] };
-  const keyMap = {
-    'job title': 'jobTitle', company: 'companyName', location: 'location',
-    'employment type': 'employmentType', department: 'department',
-    'experience required': 'experience', experience: 'experience',
-  };
-  let inSkills = false;
-  for (const line of lines) {
-    if (!line) continue;
-    const kv = line.match(/^([A-Za-z /&]+):\s*(.+)$/);
-    if (kv && keyMap[kv[1].trim().toLowerCase()]) {
-      meta[keyMap[kv[1].trim().toLowerCase()]] = kv[2].trim();
-      inSkills = false; continue;
-    }
-    const low = line.toLowerCase().replace(/:$/, '');
-    if (/^(required skills|key skills|technical skills|skills)\b/.test(low)) { inSkills = true; continue; }
-    if (inSkills) {
-      if (/^[-•*]\s+/.test(line)) {
-        const s = line.replace(/^[-•*]\s+/, '').replace(/\s*[–:-].*$/, '').trim();
-        if (s && s.length >= 3 && s.length <= 50 && !/^\d+\+?$/.test(s) && /[a-zA-Z]/.test(s)) meta.skillsRequired.push(s);
-      } else if (/^[A-Z]/.test(line) && line.length < 50 && !/[.,]$/.test(line)) { inSkills = false; }
-    }
-  }
-  meta.skillsRequired = meta.skillsRequired.slice(0, 12);
-  return meta;
 }
 
 function buildJdPdf(title, jdText) {
