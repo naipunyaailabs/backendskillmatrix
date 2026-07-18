@@ -1,8 +1,10 @@
 name: Deploy Backend to Azure Container Apps
 
-# Confirm with the team which branch is actually "production" for this repo
-# before relying on this trigger - the declared default branch is `main`, but
-# the working checkout at migration time was on `july-code`.
+# STILL UNRESOLVED as of the 2026-07 hardening pass: this triggers on `main`,
+# but all real work (including this pass's fixes) is happening on `july-code`
+# and its descendant branches -- `main` may be stale. Confirm which branch
+# Azure is actually serving traffic from before assuming pushes here deploy
+# anything, and either retarget this trigger or merge july-code -> main.
 on:
   push:
     branches: [main]
@@ -29,11 +31,13 @@ jobs:
         with:
           node-version: '20'
       - run: npm ci --omit=dev --legacy-peer-deps
-      # Not real test coverage (no test runner is wired up in this repo) -
-      # this is the one existing assertion-based script, run as a cheap
-      # smoke check, not a quality gate.
-      - name: Run smoke test
-        run: node tests/jobPostingService.test.js
+      # Real gate now: the external-posting smoke script plus unit tests for
+      # the money-path business rules (AI-interview combined-score formula,
+      # JD missing-company validation relaxation, JD skills-filter parsing,
+      # content-hash dedup). Still thin coverage overall, but these are the
+      # rules where a silent regression would be worst -- see tests/unit/.
+      - name: Run tests
+        run: npm test
 
   build-and-deploy:
     needs: smoke-test
