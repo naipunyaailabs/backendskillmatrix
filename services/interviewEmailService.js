@@ -24,24 +24,26 @@ const sendInterviewInvitation = async (candidateId, assessmentSessionId, intervi
       pass: process.env.SMTP_PASS ? '✅ Set' : '❌ Missing'
     });
 
-    // Import models dynamically to avoid circular dependency
-    const mongoose = require('mongoose');
+    // Get assessment session and user data
+    const SqlModels = require('../models/sequelize');
     
-    // Get assessment session data
-    const AssessmentSession = mongoose.model('AssessmentSession');
-    const User = mongoose.model('User');
-    
-    const assessment = await AssessmentSession.findById(assessmentSessionId || candidateId)
-      .populate('resumeId');
+    const assessment = await SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
     
     if (!assessment) {
       throw new Error('Assessment session not found');
     }
     
-    const candidateName = assessment.resumeId?.name || assessment.candidateEmail;
+    let candidateName = assessment.candidateEmail;
+    if (assessment.resumeId) {
+      try {
+        const resume = await SqlModels.Resume.findByPk(assessment.resumeId);
+        if (resume) candidateName = resume.name || assessment.candidateEmail;
+      } catch (e) { /* fallback to email */ }
+    }
+    
     const candidateEmail = assessment.candidateEmail;
     const jobTitle = assessment.jobTitle;
-    const hrUser = await User.findById(userId);
+    const hrUser = await SqlModels.User.findByPk(userId);
     
     if (!hrUser) {
       throw new Error('HR user not found');

@@ -1,7 +1,5 @@
 const nodemailer = require('nodemailer');
-const { S3Client, GetObjectCommand } = require('@aws-sdk/client-s3');
-const { Upload } = require('@aws-sdk/lib-storage');
-const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const storageService = require('./storageService');
 const PDFDocument = require('pdfkit');
 const fs = require('fs');
 const path = require('path');
@@ -25,34 +23,9 @@ const transporter = nodemailer.createTransport({
   socketTimeout: 20000,
 });
 
-// Local S3 upload helper (mirrors server upload behavior)
-async function uploadToS3(fileData, key, contentType, bucket = process.env.MINIO_BUCKET_NAME) {
-  const s3 = new S3Client({
-    region: process.env.MINIO_REGION || process.env.AWS_REGION || 'auto',
-    endpoint: process.env.MINIO_SECURE === 'true' || process.env.MINIO_SECURE === 'True' 
-      ? `https://${process.env.MINIO_ENDPOINT.replace('https://', '').replace('http://', '')}` 
-      : `http://${process.env.MINIO_ENDPOINT.replace('https://', '').replace('http://', '')}`,
-    forcePathStyle: true,
-    credentials: process.env.MINIO_ACCESS_KEY && process.env.MINIO_SECRET_KEY ? {
-      accessKeyId: process.env.MINIO_ACCESS_KEY,
-      secretAccessKey: process.env.MINIO_SECRET_KEY,
-    } : (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY ? {
-      accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-      secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-    } : undefined),
-  });
-
-  const upload = new Upload({
-    client: s3,
-    params: {
-      Bucket: bucket,
-      Key: key,
-      Body: fileData,
-      ContentType: contentType,
-    },
-  });
-
-  return upload.done();
+// Local Blob storage upload helper (mirrors server upload behavior)
+async function uploadToS3(fileData, key, contentType) {
+  return storageService.upload(key, fileData, contentType);
 }
 
 // Send offer letter summary (HR)
@@ -62,24 +35,7 @@ async function sendOfferLetterToHR(hrData, offerLetterUrl) {
   let resolvedUrl = offerLetterUrl;
   try {
     if (!/^https?:\/\//i.test(offerLetterUrl)) {
-      const s3 = new S3Client({
-        region: process.env.MINIO_REGION || process.env.AWS_REGION || 'auto',
-        endpoint: process.env.MINIO_ENDPOINT || process.env.AWS_S3_ENDPOINT,
-        forcePathStyle: true,
-        credentials: process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY ? {
-          accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-          secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-        } : (process.env.MINIO_ACCESS_KEY && process.env.MINIO_SECRET_KEY ? {
-          accessKeyId: process.env.MINIO_ACCESS_KEY,
-          secretAccessKey: process.env.MINIO_SECRET_KEY,
-        } : undefined),
-      });
-
-      const command = new GetObjectCommand({
-        Bucket: process.env.MINIO_BUCKET_NAME || process.env.AWS_S3_BUCKET,
-        Key: offerLetterUrl,
-      });
-      resolvedUrl = await getSignedUrl(s3, command, { expiresIn: 7 * 24 * 60 * 60 });
+      resolvedUrl = await storageService.getSignedViewUrl(offerLetterUrl, undefined, undefined, 7 * 24 * 60 * 60);
     }
   } catch (_) {}
 
@@ -302,13 +258,14 @@ async function generateOfferLetter(offerData) {
           const filename = `offer_letter_${candidateName.replace(/\s+/g, '_')}_${Date.now()}.pdf`;
           const s3Key = `offer-letters/${filename}`;
           
-          // Upload to S3
+          // Upload to Blob storage
           await uploadToS3(pdfBuffer, s3Key, 'application/pdf');
-          
+          const url = await storageService.getSignedViewUrl(s3Key);
+
           resolve({
             s3Key,
             filename,
-            url: `https://${process.env.AWS_S3_BUCKET}.s3.${process.env.AWS_REGION}.amazonaws.com/${s3Key}`
+            url
           });
         } catch (err) {
           reject(err);
@@ -326,51 +283,14 @@ async function generateOfferLetter(offerData) {
 // Send offer letter email (Candidate)
 async function sendOfferLetter(offerData, offerLetterUrl) {
   const { candidateName, candidateEmail, position, salary, startDate, companyName = 'Your Company' } = offerData;
-  // If an S3 key was passed instead of a URL, try to create a signed URL (works for MinIO/private buckets)
+  // If an object key was passed instead of a URL, create a signed (SAS) URL
   let resolvedUrl = offerLetterUrl;
   try {
     if (!/^https?:\/\//i.test(offerLetterUrl)) {
-      const s3 = new S3Client({
-        region: process.env.MINIO_REGION || process.env.AWS_REGION || 'auto',
-        endpoint: process.env.MINIO_ENDPOINT || process.env.AWS_S3_ENDPOINT,
-        forcePathStyle: true,
-        credentials: process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY ? {
-          accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-          secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-        } : (process.env.MINIO_ACCESS_KEY && process.env.MINIO_SECRET_KEY ? {
-          accessKeyId: process.env.MINIO_ACCESS_KEY,
-          secretAccessKey: process.env.MINIO_SECRET_KEY,
-        } : undefined),
-      });
-
-      const command = new GetObjectCommand({
-        Bucket: process.env.MINIO_BUCKET_NAME || process.env.AWS_S3_BUCKET,
-        Key: offerLetterUrl,
-      });
-      resolvedUrl = await getSignedUrl(s3, command, { expiresIn: 7 * 24 * 60 * 60 });
+      resolvedUrl = await storageService.getSignedViewUrl(offerLetterUrl, undefined, undefined, 7 * 24 * 60 * 60);
     }
   } catch (e) {
-    // fallback to PUBLIC_S3_BASE_URL if configured
-    if (!/^https?:\/\//i.test(offerLetterUrl)) {
-      if (process.env.PUBLIC_S3_BASE_URL) {
-        resolvedUrl = `${process.env.PUBLIC_S3_BASE_URL.replace(/\/$/, '')}/${offerLetterUrl}`;
-      } else if (process.env.PUBLIC_S3_BROWSER_URL) {
-        resolvedUrl = `${process.env.PUBLIC_S3_BROWSER_URL.replace(/\/$/, '')}/${encodeURIComponent(offerLetterUrl)}`;
-      }
-    }
-  }
-  // Final fallback using MINIO_ENDPOINT + BUCKET if still not a full URL
-  if (!/^https?:\/\//i.test(resolvedUrl)) {
-    const endpoint = (process.env.MINIO_ENDPOINT || '').replace(/\/$/, '');
-    const bucket = process.env.MINIO_BUCKET_NAME || process.env.AWS_S3_BUCKET || '';
-    if (endpoint && bucket) {
-      // Ensure proper HTTPS URL format for MinIO
-      const base = endpoint.startsWith('http') ? endpoint : `https://${endpoint}`;
-      resolvedUrl = `${base}/${bucket}/${offerLetterUrl}`;
-      console.log('[MAIL] Generated fallback URL:', resolvedUrl);
-    } else {
-      console.error('[MAIL] Missing MINIO_ENDPOINT or BUCKET configuration');
-    }
+    console.error('[MAIL] Failed to generate signed URL for offer letter:', e.message);
   }
   console.log('[MAIL] Candidate offer URL:', resolvedUrl);
   

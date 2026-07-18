@@ -1,6 +1,5 @@
 const nodemailer = require('nodemailer');
-const { S3Client, GetObjectCommand } = require("@aws-sdk/client-s3");
-const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
+const storageService = require('./storageService');
 const { getOfferLetterTemplate } = require('./offerLetterService');
 
 // Create transporter with better error handling
@@ -45,43 +44,10 @@ const createTransporter = () => {
   });
 };
 
-// Create S3 client used to sign the "View Offer Letter" link in the email.
-// Sign against the PUBLIC endpoint so the link resolves from the candidate's
-// device, and honour MINIO_SECURE — previously this hardcoded https://, so a
-// plain-HTTP MinIO (local dev) produced an unreachable https link.
-const createS3Client = () => {
-  const host = (process.env.MINIO_PUBLIC_ENDPOINT || process.env.MINIO_ENDPOINT || '')
-    .replace(/^https?:\/\//, '');
-  const secure = process.env.MINIO_PUBLIC_SECURE !== undefined
-    ? (process.env.MINIO_PUBLIC_SECURE === 'true' || process.env.MINIO_PUBLIC_SECURE === 'True')
-    : (process.env.MINIO_SECURE === 'true' || process.env.MINIO_SECURE === 'True');
-
-  return new S3Client({
-    region: process.env.MINIO_REGION || 'us-east-1',
-    endpoint: `${secure ? 'https' : 'http'}://${host}`,
-    forcePathStyle: true,
-    tls: secure,
-    credentials: {
-      accessKeyId: process.env.MINIO_ACCESS_KEY,
-      secretAccessKey: process.env.MINIO_SECRET_KEY,
-    },
-  });
-};
-
-// Generate long-lived signed URL (7 days) for MinIO
+// Generate long-lived signed (SAS) URL (7 days) for the "View Offer Letter" link in the email.
 const generateSignedUrl = async (s3Key) => {
   try {
-    const s3 = createS3Client();
-    const command = new GetObjectCommand({
-      Bucket: process.env.MINIO_BUCKET_NAME,
-      Key: s3Key,
-    });
-    
-    // Generate URL with 7 days expiration
-    const signedUrl = await getSignedUrl(s3, command, { 
-      expiresIn: 7 * 24 * 60 * 60 // 7 days in seconds
-    });
-    
+    const signedUrl = await storageService.getSignedViewUrl(s3Key, undefined, 'application/pdf', 7 * 24 * 60 * 60);
     console.log(`✅ Generated signed URL for ${s3Key}:`, signedUrl);
     return signedUrl;
   } catch (error) {
@@ -344,7 +310,7 @@ const sendOfferLetterToBoth = async (offerData, s3Key) => {
                 <h4 style="color: #047857; margin: 0 0 10px 0; font-size: 16px;">✅ Email Status</h4>
                 <ul style="color: #047857; margin: 10px 0; padding-left: 20px; line-height: 1.6;">
                   <li>Offer letter sent to candidate: <strong>${offerData.candidateEmail}</strong></li>
-                  <li>PDF generated and stored in MinIO</li>
+                  <li>PDF generated and securely stored</li>
                   <li>Signed URL valid for 7 days</li>
                   <li>Candidate has 7 business days to respond</li>
                 </ul>

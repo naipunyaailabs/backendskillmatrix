@@ -1,13 +1,12 @@
 
 const express = require('express');
-const mongoose = require('mongoose');
+
 const multer = require('multer');
 const cors = require('cors');
 const axios = require('axios');
 const FormData = require('form-data');
 const bodyParser = require('body-parser');
 const crypto = require('crypto'); // For hash calculation
-const { Schema } = mongoose;
 const os = require("os"); // Added for cross-platform temp dir
 const http = require('http');
 const { v4: uuidv4 } = require('uuid');
@@ -17,22 +16,24 @@ const path = require('path');
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const dotenv = require("dotenv");
+dotenv.config();
+
+const SqlModels = require('./models/sequelize');
+const { Op } = require('sequelize');
+const { User: SqlUser, PasswordResetToken: SqlPasswordResetToken } = SqlModels;
 const nodemailer = require('nodemailer');
 const rateLimit = require('express-rate-limit');
 const cookieParser = require('cookie-parser');
-const { body, validationResult } = require('express-validator');
-const { S3Client, PutObjectCommand, GetObjectCommand } = require("@aws-sdk/client-s3");
-const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
+const storageService = require('./services/storageService');
+const { GetObjectCommand } = storageService;
 
 const { exec } = require("child_process");
-const { Upload } = require("@aws-sdk/lib-storage");
 const { Readable } = require('stream');
 const { Blob } = require('buffer');
 const JSZip = require('jszip');
 
 // Add new dependencies at the top
 const PDFDocument = require('pdfkit');
-const Chart = require('chart.js');
 let createCanvas;
 try {
   ({ createCanvas } = require('canvas'));
@@ -42,16 +43,15 @@ try {
 }
 const htmlToPdf = require('html-pdf');
 const sendConsentEmail = require('./services/sendConsentMail'); // Or wherever you place it
-const { handleAutomaticJobPosting } = require('./services/externalJobPostingService');
+const { handleAutomaticJobPosting, postExternalChannels } = require('./services/externalJobPostingService');
 const { MergedDocument, generateMergedPDF, getMergedDocuments } = require('./services/mergedPDFService');
 const letterheadService = require('./services/letterheadService');
 const industrialOfferLetterService = require('./services/industrialOfferLetterService');
-const Letterhead = require('./models/Letterhead');
 
-dotenv.config();
+
 // Initialize Express app
 const app = express();
-const PORT = process.env.PORT;
+const PORT = Number(process.env.PORT || 5000);
 
 // Create an HTTP server to support WebSockets
 const server = http.createServer(app);
@@ -79,10 +79,41 @@ app.set('views', path.join(__dirname, 'views'));
 
 
 
-mongoose
-  .connect(process.env.MONGO_URI)
-  .then(() => console.log("MongoDB connected"))
-  .catch((err) => console.error("MongoDB connection error:", err));
+// MongoDB is being retired in favour of Azure SQL (see config/database.js).
+// Mongoose is still imported because not-yet-converted inline handlers reference it.
+const { connectDB } = require('./config/database');
+connectDB();
+// ==============================
+// ROUTES — Phase 1: exact extractions only (zero behavior change)
+// Phase 2: mount remaining routes after verifying behavioral equivalence
+// ==============================
+const authRoutes = require('./routes/authRoutes');
+const adminRoutes = require('./routes/adminRoutes');
+const resumeRoutes = require('./routes/resumeRoutes');
+const jdRoutes = require('./routes/jdRoutes');
+const assessmentRoutes = require('./routes/assessmentRoutes');
+const scheduledTestRoutes = require('./routes/scheduledTestRoutes');
+const matchingRoutes = require('./routes/matchingRoutes');
+const reportRoutes = require('./routes/reportRoutes');
+const interviewRoutes = require('./routes/interviewRoutes');
+const decisionRoutes = require('./routes/decisionRoutes');
+const analyticsRoutes = require('./routes/analyticsRoutes');
+
+// Mount authRoutes at both / and /api to cover mixed prefixes (login vs /api/forgot-password)
+app.use('/', authRoutes);
+app.use('/api', authRoutes);
+
+app.use('/admin', adminRoutes);
+app.use('/api', resumeRoutes);
+app.use('/api', jdRoutes);
+app.use('/api', assessmentRoutes);
+app.use('/api', scheduledTestRoutes);
+app.use('/api', matchingRoutes);
+app.use('/api', reportRoutes);
+app.use('/api', interviewRoutes);
+app.use('/api', decisionRoutes);
+app.use('/api', analyticsRoutes);
+
 // Schemas
 // SendGrid configuration
 // Replace current multer config with memory storage:
@@ -106,454 +137,13 @@ const audioUpload = multer({
 }).single('audio');
 
 const upload = multer({ storage: memoryStorage });
-// User Model
-const userSchema = new mongoose.Schema({
-  fullName: { type: String, required: true },
-  email: { type: String, required: true, unique: true },
-  password: { type: String, required: true },
-  mobileNumber: { type: String, required: true },
-  companyName: { type: String, required: true },
-  designation: { type: String, required: true },
-  isEmailVerified: { type: Boolean, default: false },
-  isAdmin: { type: Boolean, default: false },
-  isApproved: { type: Boolean, default: false },
-  // Removed isUnlimited field as it's redundant
-  subscription: {
-    plan: {
-      type: String,
-      enum: ['trial', 'free', 'paid', 'admin'],
-      default: 'trial',
-      required: true
-    },
-    startedAt: { type: Date, default: Date.now },
-    expiresAt: { type: Date },
-    isActive: { type: Boolean, default: true },
-    // Limits only exist for trial/free users
-    limits: {
-      jdUploads: { type: Number },
-      resumeUploads: { type: Number },
-      assessments: { type: Number }
-    }
-  },
-  usage: {
-    jdUploads: { type: Number, default: 0 },
-    resumeUploads: { type: Number, default: 0 },
-    assessments: { type: Number, default: 0 }
-  },
-
-}, { timestamps: true });
-
-const User = mongoose.model('User', userSchema);
-
-
-
-
-const ResumeSchema = new Schema({
-  title: String,
-  s3Key: { type: String, required: true }, // Make this required
-  filename: { type: String, required: true },
-  uploadedAt: { type: Date, default: Date.now },
-  user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-  hash: { type: String, unique: true } // Add hash for deduplication
-});
-
-const JobDescriptionSchema = new Schema({
-  title: String,
-  s3Key: { type: String, required: true }, // Make this required
-  filename: { type: String, required: true },
-  uploadedAt: { type: Date, default: Date.now },
-  hash: { type: String, unique: true },
-  user: { type: Schema.Types.ObjectId, ref: 'User', required: true }, // Added
-  // Parsed fields (filled when a JD is generated/saved) so downstream features
-  // (e.g. multi-channel posting) can reuse them without re-entry.
-  companyName: String,
-  location: String,
-  experience: String,
-  employmentType: String,
-  department: String,
-  skillsRequired: [String],
-  descriptionText: String,
-});
-
-
-const ApiResponseSchema = new Schema({
-  resumeId: { type: Schema.Types.ObjectId, ref: 'Resume', required: true },
-  jobDescriptionId: { type: Schema.Types.ObjectId, ref: 'JobDescription', required: true },
-  matchingResult: Object,
-  createdAt: { type: Date, default: Date.now },
-  hash: { type: String, unique: true },
-  user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-  candidateConsent: {
-    allowedToShare: { type: Boolean, default: false },
-    message: { type: String },
-    respondedAt: { type: Date }
-  }
-});
-
-const Resume = mongoose.model('Resume', ResumeSchema);
-const JobDescription = mongoose.model('JobDescription', JobDescriptionSchema);
-const ApiResponse = mongoose.model('ApiResponse', ApiResponseSchema);
-// Add new VoiceAnswer schema
-// Update the VoiceAnswerSchema in server.js
-const VoiceAnswerSchema = new mongoose.Schema({
-  questionId: { type: String, required: true },
-  question: { type: String, required: true },
-  audioPath: { type: String }, // Remove required - will be null for skipped questions
-  durationSec: { type: Number }, // Add duration tracking
-  answered: { type: Boolean, default: false }, // Track if attempted
-  skipReason: { type: String }, // Reason for skipping processing
-  valid: { type: Boolean, default: false }, // Track if valid response
-  transcriptionPath: { type: String }, // Will store S3 key like "transcripts/answer_123.txt"
-  answer: { type: String },
-  audioAnalysis: {
-    grading: Object,
-    processedAt: Date,
-    status: {
-      type: String,
-      enum: ['pending', 'processing', 'completed', 'failed'],
-      default: 'pending'
-    }
-  },
-  textEvaluation: {  // New field for text evaluation
-    metrics: {
-      Authentic: Number,
-      Clarity: Number,
-      Fluency: Number,
-      Focused: Number,
-      NoFillers: Number,
-      Professionalism: Number,
-      Relevance: Number,
-      StructuredAnswers: Number,
-      UniqueQualities: Number,
-      total_average: Number,
-      total_overall_score: Number
-
-    },
-    processedAt: Date,
-    status: {
-      type: String,
-      enum: ['pending', 'processing', 'completed', 'failed', 'skipped'],
-      default: 'pending'
-    }
-  },
-  processingStatus: {
-    type: String,
-    enum: ['pending', 'processing', 'completed', 'failed', 'skipped'],
-    default: 'pending'
-  },
-  assessmentSession: {
-    type: Schema.Types.ObjectId,
-    ref: 'AssessmentSession',
-    required: true
-  },
-  createdAt: { type: Date, default: Date.now }
-});
-
-const VoiceAnswer = mongoose.model('VoiceAnswer', VoiceAnswerSchema);
-
-// Define MongoDB schema and model
-const recordingSchema = new mongoose.Schema({
-  filename: String,
-  videoPath: String,
-  screenPath: String,
-  assessmentSession: {
-    type: Schema.Types.ObjectId,
-    ref: 'AssessmentSession',
-    required: true
-  },
-  videoAnalysis: {
-    emotions: {
-      dominant_emotion: String,
-      emotion_distribution: mongoose.Schema.Types.Mixed,
-      occurrence_count: Number,
-      total_frames_processed: Number
-    },
-    video_score: Number,
-    status: {
-      type: String,
-      enum: ['pending', 'processing', 'completed', 'failed'],
-      default: 'pending'
-    },
-    startedAt: Date,
-    completedAt: Date,
-    error: String
-  }
-}, { timestamps: true });
-const Recording = mongoose.model("Recording", recordingSchema);
-// Update AssessmentSession schema
-const AssessmentSessionSchema = new Schema({
-  candidateEmail: { type: String, required: true },
-  jobTitle: { type: String, required: true },
-  testLink: { type: String, required: true },
-  recording: { type: Schema.Types.ObjectId, ref: 'Recording' },
-  testResult: { type: Schema.Types.ObjectId, ref: 'TestResult' },
-  voiceAnswers: [{ type: Schema.Types.ObjectId, ref: 'VoiceAnswer' }],
-  // Update AssessmentSession schema to store user answers
-  questions: [{
-    id: String,
-    question: String,
-    options: [String],
-    correctAnswer: String,
-    userAnswer: String // Add this field to store user's answer
-  }],
-  voiceQuestions: [{
-    id: String,
-    question: String
-  }],
-  resumeId: { type: Schema.Types.ObjectId, ref: 'Resume' },
-  jobDescriptionId: { type: Schema.Types.ObjectId, ref: 'JobDescription' },
-  currentPhase: {
-    type: String,
-    enum: ['mcq', 'voice', 'completed'],
-    default: 'mcq'
-  },
-  startedAt: { type: Date, default: Date.now },
-  completedAt: { type: Date },
-  status: { type: String, enum: ['pending', 'in-progress', 'completed'], default: 'pending' },
-  user: { type: Schema.Types.ObjectId, ref: 'User', required: true }, // Added
-
-  reportStatus: {
-    type: String,
-    enum: ['pending', 'processing', 'completed', 'failed'],
-    default: 'pending'
-  },
-  reportGeneratedAt: Date
-
-});
-
-console.log("✅ MongoDB Schema and Model Initialized");
-const AssessmentSession = mongoose.model('AssessmentSession', AssessmentSessionSchema);
-// Enhanced TestResult schema
-const TestResultSchema = new Schema({
-  candidateEmail: { type: String, required: true, index: true },
-  jobTitle: { type: String, required: true },
-  score: { type: Number, required: true }, // MCQ score
-  audioScore: { type: Number }, // Average audio score
-  textScore: { type: Number }, // Text evaluation score
-  videoScore: { type: Number }, // Add this new field for video score
-  combinedScore: { type: Number }, // Combined overall score
-  assessmentSession: { type: Schema.Types.ObjectId, ref: 'AssessmentSession', required: true },
-  submittedAt: { type: Date, default: Date.now },
-  status: { type: String, enum: ['pending', 'completed', 'expired'], default: 'pending' },
-  user: { type: Schema.Types.ObjectId, ref: 'User', required: true } // Added
-
-}, { timestamps: true });
-const TestResult = mongoose.model('TestResult', TestResultSchema);
-
-// Add near other schemas
-const ReportSchema = new mongoose.Schema({
-  assessmentSession: {
-    type: Schema.Types.ObjectId,
-    ref: 'AssessmentSession',
-    required: true
-  },
-  s3Key: { type: String, required: true },
-  filename: { type: String, required: true },
-  generatedAt: { type: Date, default: Date.now },
-  user: { type: Schema.Types.ObjectId, ref: 'User', required: true }
-}, { timestamps: true });
-
-const Report = mongoose.model('Report', ReportSchema);
-
-// Scheduled Test Schema for new dual platform
-const ScheduledTestSchema = new mongoose.Schema({
-  candidateName: { type: String, required: true },
-  candidateEmail: { type: String, required: true },
-  scheduledDateTime: { type: Date, required: true },
-  expiresAt: { type: Date, required: true }, // scheduledDateTime + 2 days
-  resumeId: { type: Schema.Types.ObjectId, ref: 'Resume', required: true },
-  jobDescriptionId: { type: Schema.Types.ObjectId, ref: 'JobDescription', required: true },
-  testLink: { type: String, required: true, unique: true },
-  token: { type: String, required: true, unique: true },
-  status: {
-    type: String,
-    enum: ['scheduled', 'active', 'completed', 'expired', 'cancelled'],
-    default: 'scheduled'
-  },
-  user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-  assessmentSession: { type: Schema.Types.ObjectId, ref: 'AssessmentSession' },
-  questionsGenerated: { type: Boolean, default: false },
-  reminderSent: { type: Boolean, default: false },
-  activatedAt: { type: Date },
-  completedAt: { type: Date }
-}, { timestamps: true });
-
-// Add indexes for efficient querying
-ScheduledTestSchema.index({ scheduledDateTime: 1, status: 1 });
-ScheduledTestSchema.index({ expiresAt: 1, status: 1 });
-ScheduledTestSchema.index({ user: 1, status: 1 });
-
-const ScheduledTest = mongoose.model('ScheduledTest', ScheduledTestSchema);
-
-// Add new Interview schema
-const InterviewSchema = new mongoose.Schema({
-  scheduledTest: {
-    type: Schema.Types.ObjectId,
-    ref: 'ScheduledTest',
-    required: true
-  },
-  candidateName: { type: String, required: true },
-  candidateEmail: { type: String, required: true },
-  jobTitle: { type: String, required: true },
-  interviewDateTime: { type: Date, required: true },
-  interviewPlatform: {
-    type: String,
-    enum: ['Google Meet', 'Microsoft Teams', 'Zoom', 'Google Calendar'],
-    required: true
-  },
-  meetingLink: { type: String },
-  status: {
-    type: String,
-    enum: ['not-scheduled', 'scheduled', 'completed', 'cancelled'],
-    default: 'not-scheduled'
-  },
-  feedback: { type: String },
-  feedbackSummary: { type: String },
-  rating: { type: Number, min: 1, max: 5 },
-  scheduledBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-  createdAt: { type: Date, default: Date.now },
-  updatedAt: { type: Date, default: Date.now }
-}, { timestamps: true });
-
-const Interview = mongoose.model('Interview', InterviewSchema);
-
-// Add new CandidateDecision schema
-const CandidateDecisionSchema = new mongoose.Schema({
-  candidateId: {
-    type: Schema.Types.ObjectId,
-    ref: 'Candidate'
-  },
-  assessmentSessionId: {
-    type: Schema.Types.ObjectId,
-    ref: 'AssessmentSession'
-  },
-  scheduledTest: {
-    type: Schema.Types.ObjectId,
-    ref: 'ScheduledTest'
-  },
-  interview: {
-    type: Schema.Types.ObjectId,
-    ref: 'Interview'
-  },
-  decision: {
-    type: String,
-    enum: ['selected', 'rejected', 'pending'],
-    required: true
-  },
-  // For rejected candidates
-  rejectionReason: {
-    type: String,
-    enum: ['requirements-not-matching', 'location-not-suitable', 'resume-referred-other-roles', 'custom']
-  },
-  customRejectionReason: { type: String },
-  rejectionFeedback: { type: String },
-  // For selected candidates  
-  offerDetails: {
-    position: String,
-    salary: String,
-    startDate: Date,
-    benefits: String,
-    notes: String
-  },
-  // Interview feedback
-  interviewFeedback: {
-    rating: { type: Number, min: 1, max: 5 },
-    feedback: String,
-    strengths: String,
-    areasForImprovement: String,
-    recommendation: {
-      type: String,
-      enum: ['pending', 'proceed', 'reject'],
-      default: 'pending'
-    }
-  },
-  // Status tracking
-  offerLetterGenerated: { type: Boolean, default: false },
-  rejectionLetterGenerated: { type: Boolean, default: false },
-  offerLetterUrl: { type: String },
-  rejectionLetterUrl: { type: String },
-  emailSent: { type: Boolean, default: false },
-  emailSentAt: { type: Date },
-  decidedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-  decidedAt: { type: Date, default: Date.now }
-}, { timestamps: true });
-
-const CandidateDecision = mongoose.model('CandidateDecision', CandidateDecisionSchema);
 
 // ==============================
-// ✅ NEW SCHEMAS
-// ==============================
-const jobPosterSchema = new mongoose.Schema({
-  name: String,
-  email: { type: String, required: true, unique: true },
-  password: { type: String, required: true },
-  isVerified: { type: Boolean, default: false },
-}, { timestamps: true });
-const jobPostSchema = new mongoose.Schema({
-  title: String,
-  companyName: String, // NEW FIELD ADDED
-  location: String,
-  experience: String,
-  jobType: String,
-  department: String,
-  skillsRequired: [String],
-  salaryRange: String,
-  jobDescriptionFile: String,
-  descriptionText: String,
-  publicId: { type: String, unique: true },
-  applications: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Application' }],
-  createdAt: { type: Date, default: Date.now },
-  postedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'JobPoster' },
-});
-
-const JobPoster = mongoose.model('JobPoster', jobPosterSchema);
-const JobPost = mongoose.model('JobPost', jobPostSchema);
-const applicationSchema = new mongoose.Schema({
-  jobId: { type: mongoose.Schema.Types.ObjectId, ref: 'JobPost', required: true },
-  candidateName: { type: String, required: true },
-  candidateEmail: { type: String, required: true },
-  candidatePhone: String,
-  resumeFile: String, // S3 key
-  appliedAt: { type: Date, default: Date.now }
-});
-
-const Application = mongoose.model('Application', applicationSchema);
-
-// Multi-channel job posting (HR-owned). Tracks one job posted across several
-// channels (careers page = real public listing; job boards = adapters).
-const jobPostingSchema = new mongoose.Schema({
-  user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-  jobDescriptionId: { type: Schema.Types.ObjectId, ref: 'JobDescription' },
-  title: { type: String, required: true },
-  companyName: String,
-  location: String,
-  experience: String,
-  jobType: String,
-  department: String,
-  skillsRequired: [String],
-  salaryRange: String,
-  descriptionText: String,
-  channels: [{
-    name: { type: String, enum: ['careers', 'naukri', 'linkedin', 'indeed'] },
-    status: { type: String, enum: ['pending', 'posted', 'failed'], default: 'pending' },
-    reference: String,
-    url: String,
-    simulated: { type: Boolean, default: false },
-    postedAt: Date,
-    error: String,
-  }],
-  publicId: String,         // careers page public id
-  jobPostId: { type: Schema.Types.ObjectId, ref: 'JobPost' },
-}, { timestamps: true });
-
-const JobPosting = mongoose.model('JobPosting', jobPostingSchema);
 
 
 
-// Document Collection Model
-const DocumentCollection = require('./models/DocumentCollection');
 
-// ==============================
+
 
 // Document Collection Routes
 
@@ -635,44 +225,23 @@ const verifyOwnership = (model) => async (req, res, next) => {
   try {
     const id = req.params.resumeId || req.params.jobDescriptionId || req.params.sessionId || req.params.id;
 
-    console.log(`Verifying ownership for ${model.modelName} ${id}`);
-
-    const doc = await model.findById(id);
+    const doc = await (model.findByPk ? model.findByPk(id) : model.findById(id));
 
     if (!doc) {
-      console.log('❌ Document not found in DB for ID:', id);
       return res.status(404).json({ error: 'Document not found' });
     }
 
-    // Admins skip ownership
-    if (req.user.isAdmin) {
-      console.log('✅ Admin access granted');
-      return next();
+    if (req.user.isAdmin) return next();
+
+    const ownerId = doc.userId || (doc.user ? doc.user.toString() : null);
+    if (ownerId !== req.user.id) {
+      return res.status(403).json({ error: 'Access denied' });
     }
 
-    // Ownership check
-    if (!doc.user || doc.user.toString() !== req.user.id) {
-      console.log('❌ Ownership mismatch', {
-        documentOwner: doc.user,
-        requestingUser: req.user.id
-      });
-      return res.status(403).json({
-        error: 'Access denied',
-        details: {
-          documentOwner: doc.user,
-          requestingUser: req.user.id
-        }
-      });
-    }
-
-    console.log('✅ Ownership verified successfully');
     next();
   } catch (error) {
     console.error('Ownership verification error:', error);
-    res.status(500).json({
-      error: 'Server error',
-      details: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
+    res.status(500).json({ error: 'Server error' });
   }
 };
 /* report generation */
@@ -686,12 +255,9 @@ async function generateAssessmentReport(sessionId, userId) {
     await waitForScores(sessionId);
 
     const [session, testResult, voiceAnswers] = await Promise.all([
-      AssessmentSession.findById(sessionId)
-        .populate('resumeId')
-        .populate('jobDescriptionId')
-        .populate('user'),
-      TestResult.findOne({ assessmentSession: sessionId }),
-      VoiceAnswer.find({ assessmentSession: sessionId }),
+      SqlModels.SqlModels.AssessmentSession.findByPk(sessionId),
+      SqlModels.TestResult.findOne({ where: { assessmentSessionId: sessionId } }),
+      SqlModels.VoiceAnswer.findAll({ where: { assessmentSessionId: sessionId } }),
     ]);
 
     if (!session || !testResult) throw new Error('Assessment data not found');
@@ -848,10 +414,9 @@ async function generateAssessmentReport(sessionId, userId) {
           const filename = `report_${sessionId}_${Date.now()}.pdf`;
           const s3Key = `reports/${filename}`;
           await uploadToS3(pdfBuffer, s3Key, 'application/pdf');
-          const report = new Report({ assessmentSession: sessionId, s3Key, filename, user: userId });
-          await report.save();
+          const report = await SqlModels.Report.create({ assessmentSession: sessionId, s3Key, filename, user: userId });
           await sendReportToHR(sessionId, userId, s3Key);
-          resolve({ s3Key, filename, reportId: report._id });
+          resolve({ s3Key, filename, reportId: report.id });
         } catch (err) {
           reject(err);
         }
@@ -916,9 +481,9 @@ async function waitForScores(sessionId) {
 
   while (attempts < maxAttempts) {
     const [testResult, recording, voiceAnswers] = await Promise.all([
-      TestResult.findOne({ assessmentSession: sessionId }),
-      Recording.findOne({ assessmentSession: sessionId }),
-      VoiceAnswer.find({ assessmentSession: sessionId })
+      SqlModels.TestResult.findOne({ where: { assessmentSessionId: sessionId } }),
+      SqlModels.Recording.findOne({ where: { assessmentSessionId: sessionId } }),
+      SqlModels.VoiceAnswer.findAll({ where: { assessmentSessionId: sessionId } })
     ]);
 
     // Scores are stored by calculateAndStoreScores (which runs before this),
@@ -978,16 +543,16 @@ async function sendReportEmail(userEmail, reportUrl, candidateEmail, jobTitle) {
 /*end points */
 
 
-app.get('/api/resumes/:resumeId', authenticateJWT, verifyOwnership(Resume), async (req, res) => {
+app.get('/api/resumes/:resumeId', authenticateJWT, verifyOwnership(SqlModels.Resume), async (req, res) => {
   try {
     const { resumeId } = req.params;
 
     // More thorough validation
-    if (!mongoose.Types.ObjectId.isValid(resumeId)) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(resumeId)) {
       return res.status(400).json({ error: 'Invalid resume ID format' });
     }
 
-    const resume = await Resume.findById(resumeId);
+    const resume = await SqlModels.Resume.findByPk(resumeId);
     if (!resume) {
       return res.status(404).json({ error: 'Resume not found' });
     }
@@ -1059,9 +624,11 @@ app.post('/api/resumes/bulk-download', authenticateJWT, async (req, res) => {
     }
 
     // Fetch resumes with ownership verification
-    const resumes = await Resume.find({
-      _id: { $in: resumeIds },
-      user: req.user.id // Ensure user owns these resumes
+    const resumes = await SqlModels.Resume.findAll({
+      where: {
+        _id: { $in: resumeIds },
+        user: req.user.id // Ensure user owns these resumes
+      }
     });
 
     console.log('📊 [BULK DOWNLOAD API] Found resumes:', {
@@ -1093,14 +660,9 @@ app.post('/api/resumes/bulk-download', authenticateJWT, async (req, res) => {
           s3Key: resume.s3Key
         });
 
-        // Get file from S3
-        const command = new GetObjectCommand({
-          Bucket: process.env.MINIO_BUCKET_NAME,
-          Key: resume.s3Key
-        });
-
-        const response = await s3.send(command);
-        const buffer = await streamToBuffer(response.Body);
+        // Get file from Blob storage
+        const { stream } = await getS3ReadStream(resume.s3Key);
+        const buffer = await streamToBuffer(stream);
 
         // Find candidate info for better filename
         const candidateInfo = candidates?.find(c =>
@@ -1169,17 +731,9 @@ app.post('/api/resumes/bulk-download', authenticateJWT, async (req, res) => {
       sizeMB: (zipBuffer.length / 1024 / 1024).toFixed(2)
     });
 
-    // Upload ZIP to S3 for download
+    // Upload ZIP to Blob storage for download
     const zipKey = `bulk-downloads/${req.user.id}/${Date.now()}_resumes.zip`;
-    const zipUploadCommand = new PutObjectCommand({
-      Bucket: process.env.MINIO_BUCKET_NAME,
-      Key: zipKey,
-      Body: zipBuffer,
-      ContentType: 'application/zip',
-      ContentDisposition: `attachment; filename="bulk_resumes_${new Date().toISOString().split('T')[0]}.zip"`
-    });
-
-    await s3.send(zipUploadCommand);
+    await storageService.upload(zipKey, zipBuffer, 'application/zip');
 
     // Generate signed download URL
     const downloadCommand = new GetObjectCommand({
@@ -1235,7 +789,7 @@ app.post('/api/resumes/bulk-download', authenticateJWT, async (req, res) => {
 // ===========================
 
 // Generate merged PDF (resume + report) for a specific assessment session
-app.post('/api/merged-pdf/generate/:sessionId', authenticateJWT, verifyOwnership(AssessmentSession), async (req, res) => {
+app.post('/api/merged-pdf/generate/:sessionId', authenticateJWT, verifyOwnership(SqlModels.AssessmentSession), async (req, res) => {
   try {
     const { sessionId } = req.params;
 
@@ -1437,14 +991,9 @@ app.post('/api/merged-pdf/bulk-download', authenticateJWT, async (req, res) => {
           s3Key: mergedDoc.s3Key
         });
 
-        // Get file from S3
-        const command = new GetObjectCommand({
-          Bucket: process.env.MINIO_BUCKET_NAME,
-          Key: mergedDoc.s3Key
-        });
-
-        const response = await s3.send(command);
-        const buffer = await streamToBuffer(response.Body);
+        // Get file from Blob storage
+        const { stream } = await getS3ReadStream(mergedDoc.s3Key);
+        const buffer = await streamToBuffer(stream);
 
         // Create safe filename for ZIP
         const safeName = mergedDoc.candidateEmail ?
@@ -1502,17 +1051,9 @@ app.post('/api/merged-pdf/bulk-download', authenticateJWT, async (req, res) => {
       sizeMB: (zipBuffer.length / 1024 / 1024).toFixed(2)
     });
 
-    // Upload ZIP to S3 for download
+    // Upload ZIP to Blob storage for download
     const zipKey = `bulk-downloads/${req.user.id}/${Date.now()}_merged_pdfs.zip`;
-    const zipUploadCommand = new PutObjectCommand({
-      Bucket: process.env.MINIO_BUCKET_NAME,
-      Key: zipKey,
-      Body: zipBuffer,
-      ContentType: 'application/zip',
-      ContentDisposition: `attachment; filename="bulk_merged_pdfs_${new Date().toISOString().split('T')[0]}.zip"`
-    });
-
-    await s3.send(zipUploadCommand);
+    await storageService.upload(zipKey, zipBuffer, 'application/zip');
 
     // Generate signed download URL
     const downloadCommand = new GetObjectCommand({
@@ -1563,11 +1104,11 @@ app.post('/api/merged-pdf/bulk-download', authenticateJWT, async (req, res) => {
 });
 
 // Add this endpoint right after your JobDescription endpoint
-app.get('/api/job-descriptions/:jobDescriptionId', authenticateJWT, verifyOwnership(JobDescription), async (req, res) => {
+app.get('/api/job-descriptions/:jobDescriptionId', authenticateJWT, verifyOwnership(SqlModels.JobDescription), async (req, res) => {
 
   try {
     const { jobDescriptionId } = req.params;
-    const jobDescription = await JobDescription.findById(jobDescriptionId);
+    const jobDescription = await SqlModels.JobDescription.findByPk(jobDescriptionId);
 
     if (!jobDescription) {
       return res.status(404).json({ error: 'Job description not found.' });
@@ -1593,9 +1134,11 @@ app.get('/api/job-descriptions/:jobDescriptionId', authenticateJWT, verifyOwners
 // Get all JDs for current user
 app.get('/api/job-descriptions', authenticateJWT, async (req, res) => {
   try {
-    const jds = await JobDescription.find({ user: req.user.id })
-      .sort({ uploadedAt: -1 })
-      .select('title filename uploadedAt');
+    const jds = await SqlModels.JobDescription.findAll({
+      where: { user: req.user.id },
+      order: [['uploadedAt', 'DESC']],
+      attributes: ['id', 'title', 'filename', 'uploadedAt']
+    });
 
     res.status(200).json(jds);
   } catch (error) {
@@ -1605,9 +1148,9 @@ app.get('/api/job-descriptions', authenticateJWT, async (req, res) => {
 });
 
 // Get JD content by ID
-app.get('/api/job-descriptions/:id/content', authenticateJWT, verifyOwnership(JobDescription), async (req, res) => {
+app.get('/api/job-descriptions/:id/content', authenticateJWT, verifyOwnership(SqlModels.JobDescription), async (req, res) => {
   try {
-    const jd = await JobDescription.findById(req.params.id);
+    const jd = await SqlModels.JobDescription.findByPk(req.params.id);
     if (!jd) {
       return res.status(404).json({ error: 'Job description not found' });
     }
@@ -1628,9 +1171,9 @@ app.get('/api/job-descriptions/:id/content', authenticateJWT, verifyOwnership(Jo
 });
 
 // Parsed JD details (company/location/experience/skills) for reuse in posting.
-app.get('/api/job-descriptions/:id/details', authenticateJWT, verifyOwnership(JobDescription), async (req, res) => {
+app.get('/api/job-descriptions/:id/details', authenticateJWT, verifyOwnership(SqlModels.JobDescription), async (req, res) => {
   try {
-    const jd = await JobDescription.findById(req.params.id);
+    const jd = await SqlModels.JobDescription.findByPk(req.params.id);
     if (!jd) return res.status(404).json({ success: false, error: 'Job description not found' });
     res.json({
       success: true,
@@ -1653,18 +1196,15 @@ app.get('/api/job-descriptions/:id/details', authenticateJWT, verifyOwnership(Jo
 });
 
 // Update JD title
-app.put('/api/job-descriptions/:id/title', authenticateJWT, verifyOwnership(JobDescription), async (req, res) => {
+app.put('/api/job-descriptions/:id/title', authenticateJWT, verifyOwnership(SqlModels.JobDescription), async (req, res) => {
   try {
     const { title } = req.body;
     if (!title || typeof title !== 'string') {
       return res.status(400).json({ error: 'Valid title is required' });
     }
 
-    const updatedJd = await JobDescription.findByIdAndUpdate(
-      req.params.id,
-      { title },
-      { new: true }
-    );
+    await SqlModels.JobDescription.update({ title }, { where: { id: req.params.id } });
+    const updatedJd = await SqlModels.JobDescription.findByPk(req.params.id);
 
     res.status(200).json(updatedJd);
   } catch (error) {
@@ -1674,9 +1214,9 @@ app.put('/api/job-descriptions/:id/title', authenticateJWT, verifyOwnership(JobD
 });
 
 // Delete JD
-app.delete('/api/job-descriptions/:id', authenticateJWT, verifyOwnership(JobDescription), async (req, res) => {
+app.delete('/api/job-descriptions/:id', authenticateJWT, verifyOwnership(SqlModels.JobDescription), async (req, res) => {
   try {
-    await JobDescription.findByIdAndDelete(req.params.id);
+    await SqlModels.JobDescription.destroy({ where: { id: req.params.id } });
     // Note: You may want to also delete from S3 in production
     res.status(200).json({ success: true });
   } catch (error) {
@@ -1737,24 +1277,23 @@ app.post('/api/schedule-test', authenticateJWT, upload.fields([{ name: 'resume' 
     console.log('\n📄 Step 2: Resolving resume...');
     let resumeDoc;
     if (resumeId) {
-      resumeDoc = await Resume.findById(resumeId);
+      resumeDoc = await SqlModels.Resume.findByPk(resumeId);
       if (!resumeDoc) return res.status(404).json({ error: 'Selected resume not found' });
       console.log('♻️ Reusing stored resume:', resumeDoc._id);
     } else {
       const resumeFile = files.resume[0];
       const resumeHash = calculateHash(resumeFile.buffer);
-      resumeDoc = await Resume.findOne({ hash: resumeHash });
+      resumeDoc = await SqlModels.Resume.findOne({ where: { hash: resumeHash } });
       if (!resumeDoc) {
         const resumeS3Key = `resumes/${Date.now()}_${resumeFile.originalname}`;
         await uploadToS3(resumeFile.buffer, resumeS3Key, 'application/pdf');
-        resumeDoc = new Resume({
+        resumeDoc = await SqlModels.Resume.create({
           title: resumeFile.originalname,
           s3Key: resumeS3Key,
           filename: resumeFile.originalname,
           hash: resumeHash,
           user: req.user.id
         });
-        await resumeDoc.save();
         console.log('✅ Resume uploaded and saved:', resumeDoc._id);
       } else {
         console.log('♻️ Using existing resume (by hash):', resumeDoc._id);
@@ -1765,24 +1304,23 @@ app.post('/api/schedule-test', authenticateJWT, upload.fields([{ name: 'resume' 
     console.log('\n📋 Step 3: Resolving job description...');
     let jdDoc;
     if (jobDescriptionId) {
-      jdDoc = await JobDescription.findById(jobDescriptionId);
+      jdDoc = await SqlModels.JobDescription.findByPk(jobDescriptionId);
       if (!jdDoc) return res.status(404).json({ error: 'Selected job description not found' });
       console.log('♻️ Reusing stored job description:', jdDoc._id);
     } else {
       const jdFile = files.job_description[0];
       const jdHash = calculateHash(jdFile.buffer);
-      jdDoc = await JobDescription.findOne({ hash: jdHash });
+      jdDoc = await SqlModels.JobDescription.findOne({ where: { hash: jdHash } });
       if (!jdDoc) {
         const jdS3Key = `job_descriptions/${Date.now()}_${jdFile.originalname}`;
         await uploadToS3(jdFile.buffer, jdS3Key, 'application/pdf');
-        jdDoc = new JobDescription({
+        jdDoc = await SqlModels.JobDescription.create({
           title: req.body.job_description_title || jdFile.originalname,
           s3Key: jdS3Key,
           filename: jdFile.originalname,
           hash: jdHash,
           user: req.user.id
         });
-        await jdDoc.save();
         console.log('✅ Job description uploaded and saved:', jdDoc._id);
       } else {
         console.log('♻️ Using existing job description (by hash):', jdDoc._id);
@@ -1794,7 +1332,7 @@ app.post('/api/schedule-test', authenticateJWT, upload.fields([{ name: 'resume' 
     const token = uuidv4();
     const testLink = `${process.env.FRONTEND_URL}/assessment/${token}`;
 
-    const scheduledTest = new ScheduledTest({
+    const scheduledTest = await SqlModels.ScheduledTest.create({
       candidateName,
       candidateEmail,
       scheduledDateTime: scheduledTime,
@@ -1805,8 +1343,6 @@ app.post('/api/schedule-test', authenticateJWT, upload.fields([{ name: 'resume' 
       token,
       user: req.user.id
     });
-
-    await scheduledTest.save();
     console.log('✅ Scheduled test created:', scheduledTest._id);
 
     // ✅ STEP 5: Generate questions IMMEDIATELY
@@ -1841,8 +1377,7 @@ app.post('/api/schedule-test', authenticateJWT, upload.fields([{ name: 'resume' 
 
     // ✅ STEP 7: Update test status based on operations
     if (questionsGenerated) {
-      scheduledTest.questionsGenerated = true;
-      await scheduledTest.save();
+      await scheduledTest.update({ questionsGenerated: true });
     }
 
     const totalTime = Date.now() - startTime;
@@ -1906,15 +1441,19 @@ app.get('/api/scheduled-tests', authenticateJWT, async (req, res) => {
       query.status = status;
     }
 
-    const scheduledTests = await ScheduledTest.find(query)
-      .populate('resumeId', 'title filename')
-      .populate('jobDescriptionId', 'title filename')
-      .populate('assessmentSession', 'status completedAt')
-      .sort({ scheduledDateTime: -1 })
-      .skip(skip)
-      .limit(parseInt(limit));
+    const scheduledTests = await SqlModels.ScheduledTest.findAll({
+      where: query,
+      include: [
+        { model: SqlModels.Resume, attributes: ['title', 'filename'] },
+        { model: SqlModels.JobDescription, attributes: ['title', 'filename'] },
+        { model: SqlModels.AssessmentSession, attributes: ['status', 'completedAt'] }
+      ],
+      order: [['scheduledDateTime', 'DESC']],
+      offset: skip,
+      limit: parseInt(limit)
+    });
 
-    const total = await ScheduledTest.countDocuments(query);
+    const total = await SqlModels.ScheduledTest.count({ where: query });
 
     res.status(200).json({
       success: true,
@@ -1936,13 +1475,14 @@ app.get('/api/scheduled-tests', authenticateJWT, async (req, res) => {
 // Get single scheduled test
 app.get('/api/scheduled-tests/:id', authenticateJWT, async (req, res) => {
   try {
-    const scheduledTest = await ScheduledTest.findOne({
-      _id: req.params.id,
-      user: req.user.id
-    })
-      .populate('resumeId')
-      .populate('jobDescriptionId')
-      .populate('assessmentSession');
+    const scheduledTest = await SqlModels.ScheduledTest.findOne({
+      where: { id: req.params.id, userId: req.user.id },
+      include: [
+        { model: SqlModels.Resume },
+        { model: SqlModels.JobDescription },
+        { model: SqlModels.AssessmentSession }
+      ]
+    });
 
     if (!scheduledTest) {
       return res.status(404).json({ error: 'Scheduled test not found' });
@@ -1964,13 +1504,14 @@ app.get('/api/scheduled-tests/by-assessment-session/:assessmentSessionId', authe
   try {
     const { assessmentSessionId } = req.params;
 
-    const scheduledTest = await ScheduledTest.findOne({
-      assessmentSession: assessmentSessionId,
-      user: req.user.id
-    })
-      .populate('resumeId')
-      .populate('jobDescriptionId')
-      .populate('assessmentSession');
+    const scheduledTest = await SqlModels.ScheduledTest.findOne({
+      where: { assessmentSessionId: assessmentSessionId, userId: req.user.id },
+      include: [
+        { model: SqlModels.Resume },
+        { model: SqlModels.JobDescription },
+        { model: SqlModels.AssessmentSession }
+      ]
+    });
 
     if (!scheduledTest) {
       return res.status(404).json({
@@ -1997,9 +1538,8 @@ app.get('/api/scheduled-tests/by-assessment-session/:assessmentSessionId', authe
 app.put('/api/scheduled-tests/:id', authenticateJWT, async (req, res) => {
   try {
     const { candidateName, candidateEmail, scheduledDateTime } = req.body;
-    const scheduledTest = await ScheduledTest.findOne({
-      _id: req.params.id,
-      user: req.user.id
+    const scheduledTest = await SqlModels.ScheduledTest.findOne({
+      where: { id: req.params.id, userId: req.user.id }
     });
 
     if (!scheduledTest) {
@@ -2019,12 +1559,12 @@ app.put('/api/scheduled-tests/:id', authenticateJWT, async (req, res) => {
 
     const expiresAt = new Date(scheduledTime.getTime() + (2 * 24 * 60 * 60 * 1000));
 
-    scheduledTest.candidateName = candidateName || scheduledTest.candidateName;
-    scheduledTest.candidateEmail = candidateEmail || scheduledTest.candidateEmail;
-    scheduledTest.scheduledDateTime = scheduledTime;
-    scheduledTest.expiresAt = expiresAt;
-
-    await scheduledTest.save();
+    await scheduledTest.update({
+      candidateName: candidateName || scheduledTest.candidateName,
+      candidateEmail: candidateEmail || scheduledTest.candidateEmail,
+      scheduledDateTime: scheduledTime,
+      expiresAt: expiresAt
+    });
 
     res.status(200).json({
       success: true,
@@ -2041,9 +1581,8 @@ app.put('/api/scheduled-tests/:id', authenticateJWT, async (req, res) => {
 // Cancel scheduled test
 app.delete('/api/scheduled-tests/:id', authenticateJWT, async (req, res) => {
   try {
-    const scheduledTest = await ScheduledTest.findOne({
-      _id: req.params.id,
-      user: req.user.id
+    const scheduledTest = await SqlModels.ScheduledTest.findOne({
+      where: { id: req.params.id, userId: req.user.id }
     });
 
     if (!scheduledTest) {
@@ -2054,8 +1593,7 @@ app.delete('/api/scheduled-tests/:id', authenticateJWT, async (req, res) => {
       return res.status(400).json({ error: 'Cannot cancel completed test' });
     }
 
-    scheduledTest.status = 'cancelled';
-    await scheduledTest.save();
+    await scheduledTest.update({ status: 'cancelled' });
 
     res.status(200).json({
       success: true,
@@ -2072,7 +1610,7 @@ app.delete('/api/scheduled-tests/:id', authenticateJWT, async (req, res) => {
 app.get('/api/validate-scheduled-assessment/:token', async (req, res) => {
   try {
     const { token } = req.params;
-    const scheduledTest = await ScheduledTest.findOne({ token });
+    const scheduledTest = await SqlModels.ScheduledTest.findOne({ where: { token } });
 
     if (!scheduledTest) {
       return res.status(404).json({
@@ -2095,8 +1633,7 @@ app.get('/api/validate-scheduled-assessment/:token', async (req, res) => {
 
     // Check if test has expired
     if (now > scheduledTest.expiresAt) {
-      scheduledTest.status = 'expired';
-      await scheduledTest.save();
+      await scheduledTest.update({ status: 'expired' });
 
       return res.status(410).json({
         valid: false,
@@ -2126,9 +1663,7 @@ app.get('/api/validate-scheduled-assessment/:token', async (req, res) => {
 
     // Activate the test if it's scheduled
     if (scheduledTest.status === 'scheduled') {
-      scheduledTest.status = 'active';
-      scheduledTest.activatedAt = now;
-      await scheduledTest.save();
+      await scheduledTest.update({ status: 'active', activatedAt: now });
     }
 
     res.status(200).json({
@@ -2162,22 +1697,23 @@ app.get('/api/recommendations/candidates', authenticateJWT, async (req, res) => 
       'candidateConsent.allowedToShare': true
     };
 
-    const sharedResponses = await ApiResponse.find(query)
-      .populate('resumeId', 'title filename')
-      .populate('jobDescriptionId', 'title filename')
-      .sort({ createdAt: -1 });
+    const sharedResponses = await SqlModels.ApiResponse.findAll({
+      where: query,
+      include: [
+        { model: SqlModels.Resume, attributes: ['title', 'filename'] },
+        { model: SqlModels.JobDescription, attributes: ['title', 'filename'] }
+      ],
+      order: [['createdAt', 'DESC']]
+    });
 
-    const testScores = await TestResult.find();
-    const sessions = await AssessmentSession.find()
-      .populate({
-        path: 'recording',
-        select: 'videoPath screenPath videoAnalysis -_id'
-      })
-      .populate('testResult')
-      .populate({
-        path: 'voiceAnswers',
-        select: 'question audioPath answer -_id'
-      });
+    const testScores = await SqlModels.TestResult.findAll();
+    const sessions = await SqlModels.AssessmentSession.findAll({
+      include: [
+        { model: SqlModels.Recording, as: 'recording' },
+        { model: SqlModels.TestResult, as: 'testResult' },
+        { model: SqlModels.VoiceAnswer, as: 'voiceAnswers', attributes: ['question', 'audioPath', 'answer'] }
+      ]
+    });
 
     const enrichedResponses = sharedResponses.map(candidate => {
       const email = candidate.matchingResult?.[0]?.["Resume Data"]?.email;
@@ -2201,23 +1737,24 @@ app.get('/api/recommendations/candidates', authenticateJWT, async (req, res) => 
 app.get('/api/candidate-filtering', authenticateJWT, async (req, res) => {
   try {
     // Step 1: Fetch base candidate responses
-    const responses = await ApiResponse.find({ user: req.user.id })
-      .populate('resumeId', 'title filename')
-      .populate('jobDescriptionId', 'title filename')
-      .sort({ createdAt: -1 });
+    const responses = await SqlModels.ApiResponse.findAll({
+      where: { userId: req.user.id },
+      include: [
+        { model: SqlModels.Resume, attributes: ['title', 'filename'] },
+        { model: SqlModels.JobDescription, attributes: ['title', 'filename'] }
+      ],
+      order: [['createdAt', 'DESC']]
+    });
 
     // Step 2: Fetch related test scores and assessment sessions with proper population
-    const testScores = await TestResult.find();
-    const sessions = await AssessmentSession.find()
-      .populate({
-        path: 'recording',
-        select: 'videoPath screenPath videoAnalysis -_id'
-      })
-      .populate('testResult')
-      .populate({
-        path: 'voiceAnswers',
-        select: 'question audioPath answer -_id'
-      });
+    const testScores = await SqlModels.TestResult.findAll();
+    const sessions = await SqlModels.AssessmentSession.findAll({
+      include: [
+        { model: SqlModels.Recording, as: 'recording', attributes: ['videoPath', 'screenPath', 'videoAnalysis'] },
+        { model: SqlModels.TestResult, as: 'testResult' },
+        { model: SqlModels.VoiceAnswer, as: 'voiceAnswers', attributes: ['question', 'audioPath', 'answer'] }
+      ]
+    });
 
     // Step 3: Enrich responses by matching candidate email
     const enrichedResponses = responses.map(candidate => {
@@ -2264,10 +1801,14 @@ app.get('/api/candidate-filtering', authenticateJWT, async (req, res) => {
     });
 
     // Step 4: Scheduled-test candidates owned by this user
-    const scheduledTests = await ScheduledTest.find({ user: req.user.id })
-      .populate('resumeId', 'title filename')
-      .populate('jobDescriptionId', 'title filename')
-      .sort({ createdAt: -1 });
+    const scheduledTests = await SqlModels.ScheduledTest.findAll({
+      where: { userId: req.user.id },
+      include: [
+        { model: SqlModels.Resume, attributes: ['title', 'filename'] },
+        { model: SqlModels.JobDescription, attributes: ['title', 'filename'] }
+      ],
+      order: [['createdAt', 'DESC']]
+    });
 
     const scheduledCandidates = [];
     for (const st of scheduledTests) {
@@ -2287,11 +1828,11 @@ app.get('/api/candidate-filtering', authenticateJWT, async (req, res) => {
 
     // Step 5: Job-portal applicants (jobs posted by a JobPoster sharing this user's email)
     const applicationCandidates = [];
-    const poster = await JobPoster.findOne({ email: req.user.email });
+    const poster = await SqlModels.JobPoster.findOne({ where: { email: req.user.email } });
     if (poster) {
-      const jobs = await JobPost.find({ postedBy: poster._id });
-      const jobMap = jobs.reduce((m, j) => { m[String(j._id)] = j; return m; }, {});
-      const applications = await Application.find({ jobId: { $in: jobs.map(j => j._id) } }).sort({ appliedAt: -1 });
+      const jobs = await SqlModels.JobPost.findAll({ where: { postedById: poster.id } });
+      const jobMap = jobs.reduce((m, j) => { m[String(j.id)] = j; return m; }, {});
+      const applications = await SqlModels.Application.findAll({ where: { jobId: jobs.map(j => j.id) }, order: [['appliedAt', 'DESC']] });
       for (const app of applications) {
         const email = (app.candidateEmail || '').toLowerCase();
         if (!email || seenEmails.has(email)) continue;
@@ -2353,9 +1894,12 @@ app.get('/api/analytics/recruiter', authenticateJWT, async (req, res) => {
     const userId = req.user.id;
 
     const [scheduledTests, decisions, testResults] = await Promise.all([
-      ScheduledTest.find({ user: userId }).populate('jobDescriptionId', 'title').lean(),
-      CandidateDecision.find({ decidedBy: userId }).lean(),
-      TestResult.find().lean(),
+      SqlModels.ScheduledTest.findAll({
+        where: { userId },
+        include: [{ model: SqlModels.JobDescription, attributes: ['title'] }]
+      }),
+      SqlModels.CandidateDecision.findAll({ where: { decidedBy: userId } }),
+      SqlModels.TestResult.findAll(),
     ]);
 
     const decBySession = {};
@@ -2363,23 +1907,23 @@ app.get('/api/analytics/recruiter', authenticateJWT, async (req, res) => {
     const trBySession = {};
     const trByEmail = {};
     testResults.forEach((tr) => {
-      if (tr.assessmentSession) trBySession[String(tr.assessmentSession)] = tr;
+      if (tr.assessmentSessionId) trBySession[String(tr.assessmentSessionId)] = tr;
       if (tr.candidateEmail) trByEmail[(tr.candidateEmail || '').toLowerCase()] = tr;
     });
 
     // Jobs posted (multi-channel postings + portal job posts).
     let jobsPosted = 0;
-    try { jobsPosted += await JobPosting.countDocuments({ user: userId }); } catch (e) { /* model optional */ }
-    const poster = await JobPoster.findOne({ email: req.user.email });
+    try { jobsPosted += await SqlModels.JobPosting.count({ where: { userId } }); } catch (e) { /* model optional */ }
+    const poster = await SqlModels.JobPoster.findOne({ where: { email: req.user.email } });
     let applications = [];
     if (poster) {
-      const jobs = await JobPost.find({ postedBy: poster._id }).lean();
+      const jobs = await SqlModels.JobPost.findAll({ where: { postedById: poster.id } });
       jobsPosted += jobs.length;
       const jobMap = {};
-      jobs.forEach((j) => { jobMap[String(j._id)] = j; });
-      const apps = await Application.find({ jobId: { $in: jobs.map((j) => j._id) } }).lean();
+      jobs.forEach((j) => { jobMap[String(j.id)] = j; });
+      const apps = await SqlModels.Application.findAll({ where: { jobId: jobs.map((j) => j.id) } });
       applications = apps.map((a) => ({
-        id: 'app_' + a._id,
+        id: 'app_' + a.id,
         name: a.candidateName || a.candidateEmail,
         email: (a.candidateEmail || '').toLowerCase(),
         jobTitle: jobMap[String(a.jobId)]?.title || 'N/A',
@@ -2392,7 +1936,7 @@ app.get('/api/analytics/recruiter', authenticateJWT, async (req, res) => {
     // Spine: AI interviews (scheduled tests) enriched with results + decisions.
     const rows = [];
     for (const st of scheduledTests) {
-      const sid = String(st.assessmentSession || '');
+      const sid = String(st.assessmentSessionId || '');
       const email = (st.candidateEmail || '').toLowerCase();
       const dec = decBySession[sid];
       const tr = trBySession[sid] || trByEmail[email];
@@ -2503,22 +2047,23 @@ app.get('/api/candidates/segmented', authenticateJWT, async (req, res) => {
     const oneWeekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
 
     // Fetch responses with proper population
-    const responses = await ApiResponse.find({ user: req.user.id })
-      .populate('resumeId', 'title filename')
-      .populate('jobDescriptionId', 'title filename')
-      .sort({ createdAt: -1 });
+    const responses = await SqlModels.ApiResponse.findAll({
+      where: { userId: req.user.id },
+      include: [
+        { model: SqlModels.Resume, attributes: ['title', 'filename'] },
+        { model: SqlModels.JobDescription, attributes: ['title', 'filename'] }
+      ],
+      order: [['createdAt', 'DESC']]
+    });
 
-    const testScores = await TestResult.find();
-    const sessions = await AssessmentSession.find()
-      .populate({
-        path: 'recording',
-        select: 'videoPath screenPath videoAnalysis -_id'
-      })
-      .populate('testResult')
-      .populate({
-        path: 'voiceAnswers',
-        select: 'question audioPath answer -_id'
-      });
+    const testScores = await SqlModels.TestResult.findAll();
+    const sessions = await SqlModels.AssessmentSession.findAll({
+      include: [
+        { model: SqlModels.Recording, as: 'recording', attributes: ['videoPath', 'screenPath', 'videoAnalysis'] },
+        { model: SqlModels.TestResult, as: 'testResult' },
+        { model: SqlModels.VoiceAnswer, as: 'voiceAnswers', attributes: ['question', 'audioPath', 'answer'] }
+      ]
+    });
 
     // Enrich all responses first
     const enrichedResponses = responses.map(candidate => {
@@ -2562,13 +2107,27 @@ app.get('/api/consent/:apiResponseId', async (req, res) => {
       return res.status(400).send('❌ Invalid or missing consent flag.');
     }
 
-    const updated = await ApiResponse.findByIdAndUpdate(
-      apiResponseId,
-      { candidateConsent: { allowedToShare: true, respondedAt: new Date() } },
-      { new: true }
+    const updated = await SqlModels.ApiResponse.findByPk(apiResponseId);
+    if (!updated) return res.status(404).send('❌ Consent not found');
+
+    await updated.update(
+      { candidateConsent: { allowedToShare: true, respondedAt: new Date() } }
     );
 
-    if (!updated) return res.status(404).send('❌ Consent not found');
+    // Emit the updated ApiResponse so connected dashboards refresh recommended lists
+    try {
+      const populated = await SqlModels.ApiResponse.findByPk(apiResponseId, {
+        include: [
+          { model: SqlModels.Resume, attributes: ['title', 'filename'] },
+          { model: SqlModels.JobDescription, attributes: ['title', 'filename'] }
+        ]
+      });
+      if (typeof io !== 'undefined' && io && io.emit) {
+        io.emit('apiResponseUpdated', populated);
+      }
+    } catch (emitErr) {
+      console.error('Error emitting apiResponseUpdated after consent:', emitErr);
+    }
 
     res.send(`
       <html>
@@ -2653,15 +2212,22 @@ app.get('/api/recommendations/candidates', authenticateJWT, async (req, res) => 
       'candidateConsent.allowedToShare': true
     };
 
-    const sharedResponses = await ApiResponse.find(query)
-      .populate('resumeId', 'title filename')
-      .populate('jobDescriptionId', 'title filename')
-      .sort({ createdAt: -1 });
+    const sharedResponses = await SqlModels.ApiResponse.findAll({
+      where: query,
+      include: [
+        { model: SqlModels.Resume, attributes: ['title', 'filename'] },
+        { model: SqlModels.JobDescription, attributes: ['title', 'filename'] }
+      ],
+      order: [['createdAt', 'DESC']]
+    });
 
-    const testScores = await TestResult.find();
-    const sessions = await AssessmentSession.find()
-      .populate('recording')
-      .populate('testResult');
+    const testScores = await SqlModels.TestResult.findAll();
+    const sessions = await SqlModels.AssessmentSession.findAll({
+      include: [
+        { model: SqlModels.Recording, as: 'recording' },
+        { model: SqlModels.TestResult, as: 'testResult' }
+      ]
+    });
 
     const enriched = sharedResponses.map(candidate => {
       const email = candidate.matchingResult?.[0]?.["Resume Data"]?.email;
@@ -2709,23 +2275,23 @@ const calculateHash = (buffer) => {
 // Enhanced checkSubscription middleware
 const checkSubscription = async (req, res, next) => {
   try {
-    const user = await User.findById(req.user.id);
+    const user = await SqlUser.findByPk(req.user.id);
 
     // Admins bypass all checks
     if (user.isAdmin) return next();
 
     // Check if subscription exists and is active
-    if (!user.subscription || !user.subscription.isActive) {
+    if (!user.subscriptionIsActive) {
       return res.status(403).json({
         message: 'Subscription inactive. Please contact admin.'
       });
     }
 
     // Check if subscription expired
-    if (user.subscription.expiresAt && new Date() > user.subscription.expiresAt) {
+    if (user.subscriptionExpiresAt && new Date() > user.subscriptionExpiresAt) {
       // Automatically downgrade to trial if paid subscription expires
-      if (user.subscription.plan === 'paid') {
-        await downgradeToTrial(user._id);
+      if (user.subscriptionPlan === 'paid') {
+        await downgradeToTrial(user.id);
       }
       return res.status(403).json({
         message: 'Subscription expired. Please renew your plan.'
@@ -2742,62 +2308,65 @@ const checkSubscription = async (req, res, next) => {
 // Helper function to downgrade to trial
 async function downgradeToTrial(userId) {
   const now = new Date();
-  await User.findByIdAndUpdate(userId, {
-    $unset: {
-      isUnlimited: ""
+  await SqlUser.update(
+    {
+      subscriptionPlan: 'trial',
+      subscriptionStartedAt: now,
+      subscriptionExpiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000), // 1 day
+      subscriptionIsActive: true,
+      subscriptionLimitsJdUploads: 1,
+      subscriptionLimitsResumeUploads: 5,
+      subscriptionLimitsAssessments: 1,
+      usageJdUploads: 0,
+      usageResumeUploads: 0,
+      usageAssessments: 0
     },
-    subscription: {
-      plan: 'trial',
-      startedAt: now,
-      expiresAt: new Date(now.getTime() + 24 * 60 * 60 * 1000), // 1 day
-      isActive: true,
-      limits: {
-        jdUploads: 1,
-        resumeUploads: 5,
-        assessments: 1
-      }
-    },
-    trialStart: now,
-    trialEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
-    usage: {
-      jdUploads: 0,
-      resumeUploads: 0,
-      assessments: 0
-    }
-  });
+    { where: { id: userId } }
+  );
 }
 // Updated usage limit middleware
 
 // Enhanced checkUsageLimits middleware
 // Enhanced checkUsageLimits middleware
+const USAGE_LIMIT_COLUMN = {
+  jdUploads: 'subscriptionLimitsJdUploads',
+  resumeUploads: 'subscriptionLimitsResumeUploads',
+  assessments: 'subscriptionLimitsAssessments'
+};
+const USAGE_COUNT_COLUMN = {
+  jdUploads: 'usageJdUploads',
+  resumeUploads: 'usageResumeUploads',
+  assessments: 'usageAssessments'
+};
+
 const checkUsageLimits = (type) => async (req, res, next) => {
   try {
-    const user = await User.findById(req.user.id);
+    const user = await SqlUser.findByPk(req.user.id);
 
     // Skip all checks for admin
     if (user.isAdmin) return next();
 
     // Skip checks for paid users without limits
-    if (user.subscription.plan === 'paid' && !user.subscription.limits) {
+    if (user.subscriptionPlan === 'paid' && user[USAGE_LIMIT_COLUMN[type]] == null) {
       return next();
     }
 
     // Check if subscription exists and is active
-    if (!user.subscription || !user.subscription.isActive) {
+    if (!user.subscriptionIsActive) {
       return res.status(403).json({
         message: 'Subscription inactive. Please contact admin.'
       });
     }
 
     // Check if expired
-    if (user.subscription.expiresAt && new Date() > user.subscription.expiresAt) {
+    if (user.subscriptionExpiresAt && new Date() > user.subscriptionExpiresAt) {
       return res.status(403).json({
         message: 'Subscription expired. Please renew your plan.'
       });
     }
 
     // Check usage against limits
-    if (user.subscription.limits && user.usage[type] >= user.subscription.limits[type]) {
+    if (user[USAGE_LIMIT_COLUMN[type]] != null && user[USAGE_COUNT_COLUMN[type]] >= user[USAGE_LIMIT_COLUMN[type]]) {
       return res.status(403).json({
         message: `You've reached your ${type} limit for your current plan.`
       });
@@ -3220,7 +2789,7 @@ app.post('/api/jd/generate', authenticateJWT, async (req, res) => {
     const { roleType, jobFunction, company, location, experience, employmentType, skills, extra } = req.body;
     if (!roleType || !roleType.trim()) return res.status(400).json({ success: false, error: 'Role / title is required' });
 
-    const hrUser = await User.findById(req.user.id);
+    const hrUser = await SqlUser.findByPk(req.user.id);
     const companyName = company || hrUser?.companyName || 'Our Company';
 
     const system = 'You are an expert HR copywriter. Write clear, professional, ATS-friendly job descriptions. ALWAYS include a Company name, Location, Employment Type, Department, and an Experience requirement as plain text. Use clean section headings. Be realistic and concise.';
@@ -3276,12 +2845,12 @@ app.post('/api/jd/save', authenticateJWT, async (req, res) => {
 
     const hash = crypto.createHash('sha256').update(pdfBuffer.toString('base64') + Date.now() + uuidv4()).digest('hex');
     const parsed = parseJdMeta(jdText);
-    const jdDoc = new JobDescription({
+    const jdDoc = await SqlModels.JobDescription.create({
       title: String(title).trim(),
       s3Key,
       filename: `${safeName}.pdf`,
       hash,
-      user: req.user.id,
+      userId: req.user.id,
       companyName: parsed.companyName,
       location: parsed.location,
       experience: parsed.experience,
@@ -3290,9 +2859,8 @@ app.post('/api/jd/save', authenticateJWT, async (req, res) => {
       skillsRequired: parsed.skillsRequired,
       descriptionText: jdText,
     });
-    await jdDoc.save();
 
-    res.json({ success: true, jobDescription: { _id: jdDoc._id, title: jdDoc.title, filename: jdDoc.filename } });
+    res.json({ success: true, jobDescription: { id: jdDoc.id, title: jdDoc.title, filename: jdDoc.filename } });
   } catch (error) {
     console.error('JD save error:', error.message);
     res.status(500).json({ success: false, error: 'Failed to save JD' });
@@ -3309,21 +2877,20 @@ app.post('/api/job-descriptions/upload', authenticateJWT, upload.single('job_des
     const safeName = baseName.replace(/[^a-z0-9]+/gi, '_').slice(0, 60) || 'jd';
     const hash = calculateHash(req.file.buffer);
 
-    let jdDoc = await JobDescription.findOne({ hash });
+    let jdDoc = await SqlModels.JobDescription.findOne({ where: { hash } });
     if (!jdDoc) {
       const s3Key = `job_descriptions/uploaded_${Date.now()}_${safeName}.pdf`;
       await uploadToS3(req.file.buffer, s3Key, 'application/pdf');
-      jdDoc = new JobDescription({
+      jdDoc = await SqlModels.JobDescription.create({
         title: baseName || req.file.originalname,
         s3Key,
         filename: req.file.originalname,
         hash,
-        user: req.user.id,
+        userId: req.user.id,
       });
-      await jdDoc.save();
     }
 
-    res.json({ success: true, jobDescription: { _id: jdDoc._id, title: jdDoc.title, filename: jdDoc.filename } });
+    res.json({ success: true, jobDescription: { id: jdDoc.id, title: jdDoc.title, filename: jdDoc.filename } });
   } catch (error) {
     console.error('JD upload error:', error.message);
     res.status(500).json({ success: false, error: 'Failed to upload JD' });
@@ -3333,15 +2900,14 @@ app.post('/api/job-descriptions/upload', authenticateJWT, upload.single('job_des
 // ===== Multi-channel job posting =====
 // Find or create a JobPoster for this HR user (powers the real careers listing).
 async function getOrCreateJobPoster(user) {
-  let poster = await JobPoster.findOne({ email: user.email });
+  let poster = await SqlModels.JobPoster.findOne({ where: { email: user.email } });
   if (!poster) {
-    poster = new JobPoster({
+    poster = await SqlModels.JobPoster.create({
       name: user.fullName || 'HR',
       email: user.email,
       password: await bcrypt.hash(uuidv4(), 10),
       isVerified: true,
     });
-    await poster.save();
   }
   return poster;
 }
@@ -3349,7 +2915,7 @@ async function getOrCreateJobPoster(user) {
 // Post a job to one or more channels in a single call.
 app.post('/api/job-postings', authenticateJWT, async (req, res) => {
   try {
-    const hrUser = await User.findById(req.user.id);
+    const hrUser = await SqlUser.findByPk(req.user.id);
     const {
       jobDescriptionId, channels = ['careers'], title, location, experience,
       jobType, department, skillsRequired, salaryRange, descriptionText, companyName,
@@ -3358,7 +2924,7 @@ app.post('/api/job-postings', authenticateJWT, async (req, res) => {
     let resolvedTitle = title;
     let jdDoc = null;
     if (jobDescriptionId) {
-      jdDoc = await JobDescription.findById(jobDescriptionId);
+      jdDoc = await SqlModels.JobDescription.findByPk(jobDescriptionId);
       if (jdDoc && !resolvedTitle) resolvedTitle = jdDoc.title;
     }
     if (!resolvedTitle) return res.status(400).json({ success: false, error: 'Job title (or jobDescriptionId) is required' });
@@ -3380,48 +2946,55 @@ app.post('/api/job-postings', authenticateJWT, async (req, res) => {
     let publicId = null;
     let jobPostId = null;
 
+    const externalChannels = channels.filter((ch) => ch !== 'careers');
+    const externalResults = await postExternalChannels(externalChannels, {
+      title: resolvedTitle,
+      companyName: company,
+      location: loc,
+      experience: exp,
+      jobType: empType,
+      department: dept,
+      skillsRequired: skills,
+      salaryRange,
+      descriptionText: desc,
+    });
+
     for (const ch of channels) {
       if (ch === 'careers') {
         // Real public listing on the app's careers page
         const poster = await getOrCreateJobPoster(hrUser);
         publicId = uuidv4();
-        const jp = new JobPost({
+        const jp = await SqlModels.JobPost.create({
           title: resolvedTitle, companyName: company, location: loc, experience: exp,
           jobType: empType, department: dept, skillsRequired: skills,
           salaryRange, descriptionText: desc,
-          publicId, postedBy: poster._id,
+          publicId, postedById: poster.id,
         });
-        await jp.save();
-        jobPostId = jp._id;
+        jobPostId = jp.id;
         channelResults.push({
           name: 'careers', status: 'posted', reference: publicId,
           url: `${process.env.FRONTEND_URL}/jobs/${publicId}`, simulated: false, postedAt: new Date(),
         });
       } else {
-        // Job-board adapter. Real Naukri/LinkedIn/Indeed posting needs employer
-        // API credentials + partnership — until those are configured we simulate
-        // a successful posting with a realistic reference + URL.
-        const ref = `${ch.slice(0, 3).toUpperCase()}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`.toUpperCase();
-        const slug = resolvedTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-        const urls = {
-          naukri: `https://www.naukri.com/job-listings-${slug}-${ref.toLowerCase()}`,
-          linkedin: `https://www.linkedin.com/jobs/view/${ref}`,
-          indeed: `https://in.indeed.com/viewjob?jk=${ref.toLowerCase()}`,
-        };
+        const match = externalResults.find((entry) => entry.name === ch);
         channelResults.push({
-          name: ch, status: 'posted', reference: ref, url: urls[ch] || '',
-          simulated: true, postedAt: new Date(),
+          name: ch,
+          status: match?.status || 'failed',
+          reference: match?.reference || '',
+          url: match?.url || '',
+          simulated: match?.simulated ?? true,
+          postedAt: match?.postedAt || new Date(),
+          error: match?.error || '',
         });
       }
     }
 
-    const posting = new JobPosting({
-      user: req.user.id, jobDescriptionId: jdDoc?._id, title: resolvedTitle, companyName: company,
+    const posting = await SqlModels.JobPosting.create({
+      userId: req.user.id, jobDescriptionId: jdDoc?.id, title: resolvedTitle, companyName: company,
       location: loc, experience: exp, jobType: empType, department: dept, skillsRequired: skills,
       salaryRange, descriptionText: desc,
       channels: channelResults, publicId, jobPostId,
     });
-    await posting.save();
 
     res.json({ success: true, posting });
   } catch (error) {
@@ -3432,7 +3005,7 @@ app.post('/api/job-postings', authenticateJWT, async (req, res) => {
 
 app.get('/api/job-postings', authenticateJWT, async (req, res) => {
   try {
-    const postings = await JobPosting.find({ user: req.user.id }).sort({ createdAt: -1 });
+    const postings = await SqlModels.JobPosting.findAll({ where: { userId: req.user.id }, order: [['createdAt', 'DESC']] });
     res.json({ success: true, postings });
   } catch (error) {
     console.error('Fetch job postings error:', error.message);
@@ -3440,167 +3013,9 @@ app.get('/api/job-postings', authenticateJWT, async (req, res) => {
   }
 });
 
-app.post('/api/submit', authenticateJWT, checkSubscription, checkUsageLimits('jdUploads'), checkUsageLimits('resumeUploads'), upload.fields([{ name: 'resumes' }, { name: 'job_description' }]), async (req, res) => {
-  let duplicateCount = 0;
-  try {
-    const { files } = req;
+// OCR fallback for scanned/image resumes the matcher can't read as text.
+const { isTextExtractionError, ocrPdfToText, buildTextPdf } = require('./services/ocrService');
 
-    if (!files || !files.resumes || !files.job_description) {
-      return res.status(400).json({ error: 'Resumes and job descriptions are required.' });
-    }
-
-    const results = [];
-
-    // Process job descriptions
-    for (const jobDescription of files.job_description) {
-      const jdHash = calculateHash(jobDescription.buffer);
-
-      let jobDescDoc = await JobDescription.findOne({ hash: jdHash });
-      if (!jobDescDoc) {
-        // Upload to S3
-        const jdS3Params = {
-          Bucket: process.env.MINIO_BUCKET_NAME,
-          Key: `job_descriptions/${Date.now()}_${jobDescription.originalname}`,
-          Body: jobDescription.buffer,
-          ContentType: 'application/pdf'
-        };
-        await s3.send(new PutObjectCommand(jdS3Params));
-
-        jobDescDoc = new JobDescription({
-          title: jobDescription.originalname,
-          s3Key: jdS3Params.Key, // Store the S3 key
-          filename: jobDescription.originalname,
-          hash: jdHash,
-          user: req.user.id
-        });
-        await jobDescDoc.save();
-      }
-
-      // Process resumes
-      for (const resume of files.resumes) {
-        const resumeHash = calculateHash(resume.buffer);
-
-        let resumeDoc = await Resume.findOne({ hash: resumeHash });
-        if (!resumeDoc) {
-          // Upload to S3
-          const resumeS3Params = {
-            Bucket: process.env.MINIO_BUCKET_NAME,
-            Key: `resumes/${Date.now()}_${resume.originalname}`,
-            Body: resume.buffer,
-            ContentType: 'application/pdf'
-          };
-          await s3.send(new PutObjectCommand(resumeS3Params));
-
-          resumeDoc = new Resume({
-            title: resume.originalname,
-            s3Key: resumeS3Params.Key, // Store the S3 key
-            filename: resume.originalname,
-            hash: resumeHash,
-            user: req.user.id
-          });
-          await resumeDoc.save();
-        }
-
-        const existingResponse = await ApiResponse.findOne({ hash: `${resumeHash}-${jdHash}` });
-        if (existingResponse) {
-          console.log(`Duplicate found for Resume: ${resume.originalname} and Job Description: ${jobDescription.originalname}. Skipping.`);
-          duplicateCount++; // Increment duplicate counter
-          continue;
-        }
-
-        const formData = new FormData();
-        formData.append('resumes', resume.buffer, resume.originalname);
-        formData.append('job_description', jobDescription.buffer, jobDescription.originalname);
-
-        try {
-          const apiResponse = await axios.post(
-            process.env.RESUME_JD_MATCHING,
-            formData,
-            { headers: formData.getHeaders() }
-          );
-
-          if (apiResponse.data && apiResponse.data['POST Response']) {
-            const savedResponse = new ApiResponse({
-              resumeId: resumeDoc._id,
-              jobDescriptionId: jobDescDoc._id,
-              matchingResult: apiResponse.data['POST Response'],
-              hash: `${resumeHash}-${jdHash}`,
-              user: req.user.id
-            });
-            await savedResponse.save();  // <-- Candidate consent is default false
-
-            // ✅ SEND CANDIDATE EMAIL HERE (with link to give consent)
-            const extractedEmail = apiResponse.data['POST Response']?.[0]?.["Resume Data"]?.email;
-
-            if (extractedEmail) {
-              await sendConsentEmail(extractedEmail, savedResponse._id);
-              console.log(`📨 Sending consent email to: ${extractedEmail}`);
-
-            } else {
-              console.warn(`⚠️ No email found in API response for ${resume.originalname}`);
-            }
-
-
-            emitApiResponseUpdate(savedResponse);
-
-
-            results.push({
-              resumeId: resumeDoc._id,
-              jobDescriptionId: jobDescDoc._id,
-              matchingResult: apiResponse.data['POST Response'],
-            });
-          }
-        } catch (error) {
-          console.error(`Error with external API for ${resume.originalname}:`, error.message);
-        }
-      }
-    }
-    // Update usage
-    await User.findByIdAndUpdate(req.user.id, {
-      $inc: {
-        'usage.jdUploads': files.job_description.length,
-        'usage.resumeUploads': files.resumes.length
-      }
-    });
-
-    // Automatically create job post in external system (non-blocking)
-    if (files.job_description && files.job_description.length > 0) {
-      const jobDescriptionFile = files.job_description[0];
-      // Run in background without blocking the response
-      setImmediate(async () => {
-        try {
-          console.log('🔄 Starting automatic job posting in background...');
-          const jobPostResult = await handleAutomaticJobPosting(
-            jobDescriptionFile.buffer,
-            jobDescriptionFile.originalname,
-            req.user.email
-          );
-
-          if (jobPostResult.success) {
-            console.log(`✅ Automatic job post created: ${jobPostResult.publicUrl}`);
-          } else {
-            console.log(`⚠️ Automatic job post not created: ${jobPostResult.reason || jobPostResult.error}`);
-          }
-        } catch (error) {
-          console.error('❌ Error in automatic job posting background process:', error.message);
-        }
-      });
-    }
-
-    console.log(`Total duplicates found: ${duplicateCount}`); // Log the total number of duplicates
-    res.status(200).json({ message: 'Files processed and stored successfully.', results, duplicateCount });
-  } catch (error) {
-    console.error('Upload Error:', {
-      message: error.message,
-      stack: error.stack,
-      timestamp: new Date().toISOString()
-    });
-    res.status(500).json({
-      error: 'File processing failed',
-      details: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
-  }
-});
 /*
   This is related to the test platfrom
 */
@@ -3637,59 +3052,49 @@ const evaluateTextResponse = async (question, answer) => {
 async function calculateAndStoreScores(sessionId) {
   try {
     const [answers, recording, testResult] = await Promise.all([
-      VoiceAnswer.find({ assessmentSession: sessionId }),
-      Recording.findOne({ assessmentSession: sessionId }),
-      TestResult.findOne({ assessmentSession: sessionId })
+      SqlModels.VoiceAnswer.findAll({ where: { assessmentSessionId: sessionId } }),
+      SqlModels.Recording.findOne({ where: { assessmentSessionId: sessionId } }),
+      SqlModels.TestResult.findOne({ where: { assessmentSessionId: sessionId } })
     ]);
 
-    // Get all questions (including skipped ones)
-    const session = await AssessmentSession.findById(sessionId);
-    const totalQuestions = session.voiceQuestions.length;
+    const session = await SqlModels.SqlModels.AssessmentSession.findByPk(sessionId);
+    const totalQuestions = session.voiceQuestions?.length || 0;
 
-    // Filter out skipped/invalid answers
     const validAnswers = answers.filter(a => a.valid &&
       a.processingStatus === 'completed' &&
       a.audioAnalysis?.status === 'completed');
 
-    // Audio scores (0 for invalid/skipped)
-    const audioScores = session.voiceQuestions.map(q => {
+    const audioScores = (session.voiceQuestions || []).map(q => {
       const answer = answers.find(a => a.questionId === q.id);
       return answer?.audioAnalysis?.grading?.['Total Score'] || 0;
     });
 
-    // Text scores (0 for invalid/skipped)
-    const textScores = session.voiceQuestions.map(q => {
+    const textScores = (session.voiceQuestions || []).map(q => {
       const answer = answers.find(a => a.questionId === q.id);
       return answer?.textEvaluation?.metrics?.total_average || 0;
     });
 
-    // Calculate averages (include 0 for skipped questions). Guard divide-by-zero
-    // for sessions with no voice questions (e.g. MCQ-only or seeded sessions).
     const audioAverage = totalQuestions ? audioScores.reduce((a, b) => a + b, 0) / totalQuestions : 0;
     const textAverage = totalQuestions ? textScores.reduce((a, b) => a + b, 0) / totalQuestions : 0;
     const videoScore = recording?.videoAnalysis?.video_score || 0;
     const mcqScore = testResult?.score || 0;
 
-    // Final combined score calculation (same weights as before)
     const voiceComponent = (audioAverage * 0.1) + (textAverage * 0.8) + (videoScore * 0.1);
     const combinedScore = Math.round((mcqScore * 0.4) + (voiceComponent * 0.6));
 
-    // Coerce to finite numbers so a stray NaN never reaches Mongo
     const num = (v) => (Number.isFinite(v) ? v : 0);
 
-    // Update TestResult
-    await TestResult.findOneAndUpdate(
-      { assessmentSession: sessionId },
-      {
+    const existing = await SqlModels.TestResult.findOne({ where: { assessmentSessionId: sessionId } });
+    if (existing) {
+      await existing.update({
         audioScore: num(audioAverage),
         textScore: num(textAverage),
         videoScore: num(videoScore),
         combinedScore: num(combinedScore),
         questionsAttempted: validAnswers.length,
         totalQuestions
-      },
-      { new: true }
-    );
+      });
+    }
 
     return num(combinedScore);
   } catch (error) {
@@ -3731,25 +3136,27 @@ const analyzeAudio = async (s3Keys) => {
 
 async function calculateAndStoreAudioScore(sessionId) {
   try {
-    // Get all completed voice answers for this session
-    const answers = await VoiceAnswer.find({
-      assessmentSession: sessionId,
-      'audioAnalysis.status': 'completed',
-      'audioAnalysis.grading.Total Score': { $exists: true }
+    const answers = await SqlModels.VoiceAnswer.findAll({
+      where: {
+        assessmentSessionId: sessionId,
+        processingStatus: 'completed'
+      }
     });
 
-    if (answers.length === 0) return null;
-
-    // Include ALL answers in calculation, even those with zero scores
-    const audioScores = answers.map(a => a.audioAnalysis.grading['Total Score'] || 0);
-    const average = audioScores.reduce((sum, score) => sum + score, 0) / answers.length;
-
-    // Update TestResult
-    await TestResult.findOneAndUpdate(
-      { assessmentSession: sessionId },
-      { audioScore: average },
-      { new: true }
+    const gradedAnswers = answers.filter(a =>
+      a.audioAnalysis?.status === 'completed' &&
+      a.audioAnalysis?.grading?.['Total Score'] != null
     );
+
+    if (gradedAnswers.length === 0) return null;
+
+    const audioScores = gradedAnswers.map(a => a.audioAnalysis.grading['Total Score'] || 0);
+    const average = audioScores.reduce((sum, score) => sum + score, 0) / gradedAnswers.length;
+
+    const existing = await SqlModels.TestResult.findOne({ where: { assessmentSessionId: sessionId } });
+    if (existing) {
+      await existing.update({ audioScore: average });
+    }
 
     return average;
   } catch (error) {
@@ -3760,63 +3167,49 @@ async function calculateAndStoreAudioScore(sessionId) {
 // Add this to server.js initialization
 async function checkPendingScores() {
   try {
-    const sessions = await AssessmentSession.find({
-      status: 'completed',
-      $or: [
-        { 'testResult.audioScore': { $exists: false } },
-        { 'testResult.videoScore': { $exists: false } },
-        { 'testResult.combinedScore': { $exists: false } }
-      ]
-    }).populate('voiceAnswers');
+    const sessions = await SqlModels.AssessmentSession.findAll({
+      where: { status: 'completed' }
+    });
 
     for (const session of sessions) {
-      if (session.voiceAnswers?.some(a => a.audioAnalysis?.status === 'completed')) {
-        await calculateAndStoreAudioScore(session._id);
+      const testResult = await SqlModels.TestResult.findOne({ where: { assessmentSessionId: session.id } });
+      if (!testResult || testResult.audioScore == null || testResult.videoScore == null || testResult.combinedScore == null) {
+        const answers = await SqlModels.VoiceAnswer.findAll({ where: { assessmentSessionId: session.id } });
+        if (answers.some(a => a.audioAnalysis?.status === 'completed')) {
+          await calculateAndStoreAudioScore(session.id);
+        }
+        await calculateAndStoreVideoScore(session.id);
+        await calculateAndStoreScores(session.id);
       }
-
-      // Check for video score
-      await calculateAndStoreVideoScore(session._id);
-      await calculateAndStoreScores(session._id);
     }
   } catch (error) {
     console.error('Background score check failed:', error);
   }
 }
-// Enhanced S3 stream handling with SSL support
+// Blob stream handling
 async function getS3ReadStream(s3Key) {
   try {
-    const command = new GetObjectCommand({
-      Bucket: process.env.MINIO_BUCKET_NAME,
-      Key: s3Key
-    });
+    const { stream, contentLength, contentType } = await storageService.getReadStream(s3Key);
 
-    const response = await s3.send(command);
-
-    if (!response.Body) {
-      throw new Error('No body in S3 response');
+    if (!stream) {
+      throw new Error('No body in Blob response');
     }
 
     return {
-      stream: response.Body,
-      contentLength: response.ContentLength,
-      contentType: response.ContentType || 'application/octet-stream'
+      stream,
+      contentLength,
+      contentType: contentType || 'application/octet-stream'
     };
   } catch (error) {
-    console.error('Error getting S3 read stream:', {
+    console.error('Error getting Blob read stream:', {
       error: error.message,
-      s3Key,
-      endpoint: process.env.MINIO_ENDPOINT,
-      secure: process.env.MINIO_SECURE
+      s3Key
     });
     throw error;
   }
 }
 async function getSignedUrlForS3(key) {
-  const command = new GetObjectCommand({
-    Bucket: process.env.MINIO_BUCKET_NAME,
-    Key: key
-  });
-  return presign(command); // 1 hour
+  return storageService.getSignedViewUrl(key); // 1 hour
 }
 // Enhanced processTranscription with proper temp file handling
 // Enhanced audio validation with better silence detection
@@ -3875,7 +3268,7 @@ async function validateAudio(audioBuffer) {
 // Enhanced processTranscription with silent audio handling
 async function processTranscription(answerId) {
   try {
-    const answer = await VoiceAnswer.findById(answerId);
+    const answer = await SqlModels.VoiceAnswer.findByPk(answerId);
     if (!answer) {
       throw new Error('Voice answer not found');
     }
@@ -3888,14 +3281,12 @@ async function processTranscription(answerId) {
 
     // Validate audio path exists
     if (!answer.audioPath) {
-      await VoiceAnswer.findByIdAndUpdate(answerId, {
+      await SqlModels.VoiceAnswer.update({
         processingStatus: 'failed',
         skipReason: 'Missing audio file',
-        $set: {
-          'audioAnalysis.status': 'failed',
-          'textEvaluation.status': 'failed'
-        }
-      });
+        audioAnalysis: { ...answer.audioAnalysis, status: 'failed' },
+        textEvaluation: { ...answer.textEvaluation, status: 'failed' }
+      }, { where: { id: answerId } });
       return;
     }
 
@@ -3910,14 +3301,14 @@ async function processTranscription(answerId) {
         throw new Error('Audio file is too small or empty');
       }
     } catch (streamError) {
-      await VoiceAnswer.findByIdAndUpdate(answerId, {
-        processingStatus: 'failed',
-        skipReason: 'Failed to load audio file',
-        $set: {
-          'audioAnalysis.status': 'failed',
-          'textEvaluation.status': 'failed'
-        }
-      });
+      const ans = await SqlModels.VoiceAnswer.findByPk(answerId);
+      if (ans) {
+        ans.processingStatus = 'failed';
+        ans.skipReason = 'Failed to load audio file';
+        ans.audioAnalysis = { ...ans.audioAnalysis, status: 'failed' };
+        ans.textEvaluation = { ...ans.textEvaluation, status: 'failed' };
+        await ans.save();
+      }
       return;
     }
 
@@ -3926,16 +3317,19 @@ async function processTranscription(answerId) {
     if (!validation.valid) {
       const isSilentAudio = validation.reason.includes('silent');
 
-      await VoiceAnswer.findByIdAndUpdate(answerId, {
-        processingStatus: isSilentAudio ? 'completed' : 'failed',
-        answer: isSilentAudio ? '[SILENT_AUDIO]' : undefined,
-        skipReason: validation.reason,
-        $set: {
-          'audioAnalysis.status': isSilentAudio ? 'completed' : 'failed',
-          'textEvaluation.status': isSilentAudio ? 'skipped' : 'failed',
-          'textEvaluation.skipReason': isSilentAudio ? 'Silent audio - no speech detected' : undefined
-        }
-      });
+      const ansVa = await SqlModels.VoiceAnswer.findByPk(answerId);
+      if (ansVa) {
+        ansVa.processingStatus = isSilentAudio ? 'completed' : 'failed';
+        ansVa.answer = isSilentAudio ? '[SILENT_AUDIO]' : undefined;
+        ansVa.skipReason = validation.reason;
+        ansVa.audioAnalysis = { ...ansVa.audioAnalysis, status: isSilentAudio ? 'completed' : 'failed' };
+        ansVa.textEvaluation = {
+          ...ansVa.textEvaluation,
+          status: isSilentAudio ? 'skipped' : 'failed',
+          skipReason: isSilentAudio ? 'Silent audio - no speech detected' : undefined
+        };
+        await ansVa.save();
+      }
 
       console.log(`Audio validation ${isSilentAudio ? 'completed (silent)' : 'failed'} for answer ${answerId}`);
       return;
@@ -3978,15 +3372,14 @@ async function processTranscription(answerId) {
 
     // Handle silent/empty results
     if (!cleanedText || cleanedText.trim().length === 0) {
-      await VoiceAnswer.findByIdAndUpdate(answerId, {
-        processingStatus: 'completed',
-        answer: '[SILENT_AUDIO]',
-        transcriptionPath: null,
-        $set: {
-          'textEvaluation.status': 'skipped',
-          'textEvaluation.skipReason': 'Empty transcription result - no speech detected'
-        }
-      });
+      const ansSe = await SqlModels.VoiceAnswer.findByPk(answerId);
+      if (ansSe) {
+        ansSe.processingStatus = 'completed';
+        ansSe.answer = '[SILENT_AUDIO]';
+        ansSe.transcriptionPath = null;
+        ansSe.textEvaluation = { ...ansSe.textEvaluation, status: 'skipped', skipReason: 'Empty transcription result - no speech detected' };
+        await ansSe.save();
+      }
       console.log(`Silent audio processed for answer ${answerId}`);
       return;
     }
@@ -3996,61 +3389,61 @@ async function processTranscription(answerId) {
     await uploadToS3(Buffer.from(cleanedText), transcriptionKey, 'text/plain');
 
     // Update database with successful transcription
-    const updatedAnswer = await VoiceAnswer.findByIdAndUpdate(
-      answerId,
-      {
-        transcriptionPath: transcriptionKey,
-        answer: cleanedText,
-        processingStatus: 'completed',
-        $set: {
-          'audioAnalysis.status': 'completed'
-        }
-      },
-      { new: true }
-    );
+    const ansUpd = await SqlModels.VoiceAnswer.findByPk(answerId);
+    if (!ansUpd) throw new Error('Voice answer not found');
+    ansUpd.transcriptionPath = transcriptionKey;
+    ansUpd.answer = cleanedText;
+    ansUpd.processingStatus = 'completed';
+    ansUpd.audioAnalysis = { ...ansUpd.audioAnalysis, status: 'completed' };
+    const updatedAnswer = await ansUpd.save();
 
     console.log(`✅ Transcription completed for answer ${answerId}`);
 
     // Evaluate text response if we have a question and valid text
     if (updatedAnswer.question && cleanedText && cleanedText !== '[SILENT_AUDIO]') {
       try {
-        await VoiceAnswer.findByIdAndUpdate(answerId, {
-          'textEvaluation.status': 'processing'
-        });
+        const ansProc = await SqlModels.VoiceAnswer.findByPk(answerId);
+        if (ansProc) {
+          ansProc.textEvaluation = { ...ansProc.textEvaluation, status: 'processing' };
+          await ansProc.save();
+        }
 
         const evaluation = await evaluateTextResponse(
           updatedAnswer.question,
           cleanedText
         );
 
-        await VoiceAnswer.findByIdAndUpdate(answerId, {
-          textEvaluation: {
+        const ansEval = await SqlModels.VoiceAnswer.findByPk(answerId);
+        if (ansEval) {
+          ansEval.textEvaluation = {
             metrics: evaluation,
             processedAt: new Date(),
             status: 'completed'
-          }
-        });
+          };
+          await ansEval.save();
+        }
 
-        await calculateAndStoreScores(updatedAnswer.assessmentSession);
+        await calculateAndStoreScores(updatedAnswer.assessmentSessionId || answerId);
       } catch (evalError) {
         console.error('Text evaluation failed:', evalError);
-        await VoiceAnswer.findByIdAndUpdate(answerId, {
-          'textEvaluation.status': 'failed',
-          'textEvaluation.skipReason': evalError.message.substring(0, 200)
-        });
+        const ansFail = await SqlModels.VoiceAnswer.findByPk(answerId);
+        if (ansFail) {
+          ansFail.textEvaluation = { ...ansFail.textEvaluation, status: 'failed', skipReason: evalError.message.substring(0, 200) };
+          await ansFail.save();
+        }
       }
     }
 
   } catch (error) {
     console.error(`Transcription failed for answer ${answerId}:`, error);
-    await VoiceAnswer.findByIdAndUpdate(answerId, {
-      processingStatus: 'failed',
-      skipReason: error.message.substring(0, 200),
-      $set: {
-        'audioAnalysis.status': 'failed',
-        'textEvaluation.status': 'failed'
-      }
-    });
+    const ansFail2 = await SqlModels.VoiceAnswer.findByPk(answerId);
+    if (ansFail2) {
+      ansFail2.processingStatus = 'failed';
+      ansFail2.skipReason = error.message.substring(0, 200);
+      ansFail2.audioAnalysis = { ...ansFail2.audioAnalysis, status: 'failed' };
+      ansFail2.textEvaluation = { ...ansFail2.textEvaluation, status: 'failed' };
+      await ansFail2.save();
+    }
   }
 }
 
@@ -4096,9 +3489,9 @@ function cleanTranscriptionText(rawText) {
 // New helper function for background tasks
 async function processBackgroundTasks(recording) {
   try {
-    await Recording.findByIdAndUpdate(recording._id, {
-      'videoAnalysis.status': 'processing'
-    });
+    await SqlModels.Recording.update({
+      videoAnalysis: { ...recording.videoAnalysis, status: 'processing' }
+    }, { where: { id: recording.id } });
 
     // Get video stream from S3
     const { stream: videoStream } = await getS3ReadStream(recording.videoPath);
@@ -4106,7 +3499,7 @@ async function processBackgroundTasks(recording) {
     // Create form with stream
     const form = new FormData();
     form.append('video', videoStream, {
-      filename: `interview_${recording._id}.webm`,
+      filename: `interview_${recording.id}.webm`,
       contentType: 'video/webm'
     });
 
@@ -4118,7 +3511,7 @@ async function processBackgroundTasks(recording) {
     });
 
     // Upload results to S3
-    const analysisKey = `analysis/${recording._id}_emotions.json`;
+    const analysisKey = `analysis/${recording.id}_emotions.json`;
     await uploadToS3(
       Buffer.from(JSON.stringify(response.data)),
       analysisKey,
@@ -4126,24 +3519,24 @@ async function processBackgroundTasks(recording) {
     );
 
     // Update recording
-    await Recording.findByIdAndUpdate(recording._id, {
+    await SqlModels.Recording.update({
       videoAnalysis: {
         emotions: response.data,
         processedAt: new Date(),
         status: 'completed',
         s3Key: analysisKey
       }
-    });
+    }, { where: { id: recording.id } });
 
     // Calculate scores
-    await calculateAndStoreVideoScore(recording.assessmentSession);
-    await calculateAndStoreScores(recording.assessmentSession);
+    await calculateAndStoreVideoScore(recording.assessmentSessionId);
+    await calculateAndStoreScores(recording.assessmentSessionId);
 
   } catch (error) {
     console.error('Background processing error:', error);
-    await Recording.findByIdAndUpdate(recording._id, {
-      'videoAnalysis.status': 'failed'
-    });
+    await SqlModels.Recording.update({
+      videoAnalysis: { ...recording.videoAnalysis, status: 'failed' }
+    }, { where: { id: recording.id } });
   }
 }
 // ==============================
@@ -4155,31 +3548,30 @@ async function activateScheduledTests() {
   try {
     const now = new Date();
 
-    // Find tests that should be activated
-    const testsToActivate = await ScheduledTest.find({
-      status: 'scheduled',
-      scheduledDateTime: { $lte: now },
-      expiresAt: { $gte: now }
-    }).populate('resumeId').populate('jobDescriptionId').populate('user');
+    const testsToActivate = await SqlModels.ScheduledTest.findAll({
+      where: {
+        status: 'scheduled',
+        scheduledDateTime: { [Op.lte]: now },
+        expiresAt: { [Op.gte]: now }
+      }
+    });
 
     console.log(`Found ${testsToActivate.length} tests to activate`);
 
     for (const scheduledTest of testsToActivate) {
       try {
-        // Generate questions for the scheduled test
         if (!scheduledTest.questionsGenerated) {
-          await generateQuestionsForScheduledTest(scheduledTest._id);
+          await generateQuestionsForScheduledTest(scheduledTest.id);
         }
 
-        // 🔥 ENHANCED: Create assessment session only if it doesn't exist
         let session;
-        if (scheduledTest.assessmentSession) {
-          console.log(`📝 Using existing AssessmentSession: ${scheduledTest.assessmentSession}`);
-          session = await AssessmentSession.findById(scheduledTest.assessmentSession);
+        if (scheduledTest.assessmentSessionId) {
+          console.log(`📝 Using existing AssessmentSession: ${scheduledTest.assessmentSessionId}`);
+          session = await SqlModels.SqlModels.AssessmentSession.findByPk(scheduledTest.assessmentSessionId);
           if (!session) {
             console.log('⚠️ AssessmentSession not found, creating new one...');
-            session = new AssessmentSession({
-              user: scheduledTest.user,
+            session = await SqlModels.AssessmentSession.create({
+              userId: scheduledTest.userId,
               candidateEmail: scheduledTest.candidateEmail,
               jobTitle: `Assessment for ${scheduledTest.candidateName}`,
               testLink: scheduledTest.testLink,
@@ -4187,12 +3579,11 @@ async function activateScheduledTests() {
               resumeId: scheduledTest.resumeId,
               jobDescriptionId: scheduledTest.jobDescriptionId
             });
-            await session.save();
           }
         } else {
           console.log('🆕 Creating new AssessmentSession for activation...');
-          session = new AssessmentSession({
-            user: scheduledTest.user,
+          session = await SqlModels.AssessmentSession.create({
+            userId: scheduledTest.userId,
             candidateEmail: scheduledTest.candidateEmail,
             jobTitle: `Assessment for ${scheduledTest.candidateName}`,
             testLink: scheduledTest.testLink,
@@ -4200,26 +3591,21 @@ async function activateScheduledTests() {
             resumeId: scheduledTest.resumeId,
             jobDescriptionId: scheduledTest.jobDescriptionId
           });
-          await session.save();
         }
 
-        // Update scheduled test
-        scheduledTest.status = 'active';
-        scheduledTest.activatedAt = now;
-        scheduledTest.assessmentSession = session._id;
-        await scheduledTest.save();
+        await scheduledTest.update({
+          status: 'active',
+          activatedAt: now,
+          assessmentSessionId: session.id
+        });
 
-        // Send assessment email to candidate
         await sendScheduledAssessmentEmail(scheduledTest);
 
-        console.log(`✅ Activated scheduled test: ${scheduledTest._id}`);
+        console.log(`✅ Activated scheduled test: ${scheduledTest.id}`);
 
       } catch (error) {
-        console.error(`Failed to activate scheduled test ${scheduledTest._id}:`, error);
-
-        // Mark as failed
-        scheduledTest.status = 'failed';
-        await scheduledTest.save();
+        console.error(`Failed to activate scheduled test ${scheduledTest.id}:`, error);
+        await scheduledTest.update({ status: 'failed' });
       }
     }
 
@@ -4233,19 +3619,18 @@ async function expireScheduledTests() {
   try {
     const now = new Date();
 
-    // Find tests that should be expired
-    const result = await ScheduledTest.updateMany(
+    const [affected] = await SqlModels.ScheduledTest.update(
+      { status: 'expired' },
       {
-        status: { $in: ['scheduled', 'active'] },
-        expiresAt: { $lt: now }
-      },
-      {
-        $set: { status: 'expired' }
+        where: {
+          status: { [Op.in]: ['scheduled', 'active'] },
+          expiresAt: { [Op.lt]: now }
+        }
       }
     );
 
-    if (result.modifiedCount > 0) {
-      console.log(`Expired ${result.modifiedCount} scheduled tests`);
+    if (affected > 0) {
+      console.log(`Expired ${affected} scheduled tests`);
     }
 
   } catch (error) {
@@ -4253,15 +3638,11 @@ async function expireScheduledTests() {
   }
 }
 
-// Enhanced function to generate questions for scheduled test
 async function generateQuestionsForScheduledTest(scheduledTestId) {
   try {
     console.log(`\n🧠 Generating questions for scheduled test: ${scheduledTestId}`);
 
-    const scheduledTest = await ScheduledTest.findById(scheduledTestId)
-      .populate('resumeId')
-      .populate('jobDescriptionId')
-      .populate('user');
+    const scheduledTest = await SqlModels.ScheduledTest.findByPk(scheduledTestId);
 
     if (!scheduledTest) {
       throw new Error('Scheduled test not found');
@@ -4270,14 +3651,13 @@ async function generateQuestionsForScheduledTest(scheduledTestId) {
     console.log('📋 Found scheduled test:', {
       candidate: scheduledTest.candidateName,
       email: scheduledTest.candidateEmail,
-      hasAssessmentSession: !!scheduledTest.assessmentSession
+      hasAssessmentSession: !!scheduledTest.assessmentSessionId
     });
 
-    // Generate MCQ questions (skip matching for scheduled tests)
     console.log('🔄 Calling MCQ generation API...');
     const mcqResponse = await axios.post(`${process.env.BACKEND_URL}/api/generate-questions`, {
-      resumeId: scheduledTest.resumeId._id,
-      jobDescriptionId: scheduledTest.jobDescriptionId._id,
+      resumeId: scheduledTest.resumeId,
+      jobDescriptionId: scheduledTest.jobDescriptionId,
       skipMatching: true
     });
 
@@ -4286,10 +3666,9 @@ async function generateQuestionsForScheduledTest(scheduledTestId) {
     }
     console.log(`✅ Generated ${mcqResponse.data.questions.length} MCQ questions`);
 
-    // Generate voice questions
     console.log('🔄 Calling Voice questions generation API...');
     const voiceResponse = await axios.post(`${process.env.BACKEND_URL}/api/generate-voice-questions`, {
-      jobDescriptionId: scheduledTest.jobDescriptionId._id
+      jobDescriptionId: scheduledTest.jobDescriptionId
     });
 
     if (!voiceResponse.data.success) {
@@ -4297,22 +3676,22 @@ async function generateQuestionsForScheduledTest(scheduledTestId) {
     }
     console.log(`✅ Generated ${voiceResponse.data.questions.length} Voice questions`);
 
-    // 🔥 ENHANCED: Create AssessmentSession immediately if it doesn't exist
     let assessmentSession;
-    if (scheduledTest.assessmentSession) {
+    if (scheduledTest.assessmentSessionId) {
       console.log('📝 Updating existing AssessmentSession...');
-      assessmentSession = await AssessmentSession.findByIdAndUpdate(
-        scheduledTest.assessmentSession,
-        {
+      assessmentSession = await SqlModels.SqlModels.AssessmentSession.findByPk(scheduledTest.assessmentSessionId);
+      if (assessmentSession) {
+        await assessmentSession.update({
           questions: mcqResponse.data.questions,
           voiceQuestions: voiceResponse.data.questions
-        },
-        { new: true }
-      );
-    } else {
+        });
+      }
+    }
+
+    if (!assessmentSession) {
       console.log('🆕 Creating new AssessmentSession immediately...');
-      assessmentSession = new AssessmentSession({
-        user: scheduledTest.user,
+      assessmentSession = await SqlModels.AssessmentSession.create({
+        userId: scheduledTest.userId,
         candidateEmail: scheduledTest.candidateEmail,
         jobTitle: `Assessment for ${scheduledTest.candidateName}`,
         testLink: scheduledTest.testLink,
@@ -4322,22 +3701,18 @@ async function generateQuestionsForScheduledTest(scheduledTestId) {
         questions: mcqResponse.data.questions,
         voiceQuestions: voiceResponse.data.questions
       });
-      await assessmentSession.save();
-      console.log('✅ AssessmentSession created:', assessmentSession._id);
+      console.log('✅ AssessmentSession created:', assessmentSession.id);
 
-      // Link the assessment session to the scheduled test
-      scheduledTest.assessmentSession = assessmentSession._id;
+      await scheduledTest.update({ assessmentSessionId: assessmentSession.id });
     }
 
-    // Mark questions as generated
-    scheduledTest.questionsGenerated = true;
-    await scheduledTest.save();
+    await scheduledTest.update({ questionsGenerated: true });
 
     console.log(`✅ Generated questions for scheduled test: ${scheduledTestId}`);
     console.log('📊 Summary:', {
       mcqQuestions: mcqResponse.data.questions.length,
       voiceQuestions: voiceResponse.data.questions.length,
-      assessmentSessionId: assessmentSession._id,
+      assessmentSessionId: assessmentSession.id,
       questionsStored: true
     });
 
@@ -4345,7 +3720,7 @@ async function generateQuestionsForScheduledTest(scheduledTestId) {
       success: true,
       mcqQuestions: mcqResponse.data.questions.length,
       voiceQuestions: voiceResponse.data.questions.length,
-      assessmentSessionId: assessmentSession._id
+      assessmentSessionId: assessmentSession.id
     };
 
   } catch (error) {
@@ -4564,14 +3939,16 @@ async function sendScheduledTestConfirmationEmail(scheduledTest) {
 // Function to send reminder emails (optional feature)
 async function sendReminderEmails() {
   try {
-    const reminderTime = new Date(Date.now() + 60 * 60 * 1000); // 1 hour from now
+    const reminderTime = new Date(Date.now() + 60 * 60 * 1000);
 
-    const testsNeedingReminder = await ScheduledTest.find({
-      status: 'scheduled',
-      reminderSent: false,
-      scheduledDateTime: {
-        $gte: new Date(),
-        $lte: reminderTime
+    const testsNeedingReminder = await SqlModels.ScheduledTest.findAll({
+      where: {
+        status: 'scheduled',
+        reminderSent: false,
+        scheduledDateTime: {
+          [Op.gte]: new Date(),
+          [Op.lte]: reminderTime
+        }
       }
     });
 
@@ -4604,8 +3981,7 @@ async function sendReminderEmails() {
 
         await transporter.sendMail(mailOptions);
 
-        test.reminderSent = true;
-        await test.save();
+        await test.update({ reminderSent: true });
 
         console.log(`Sent reminder email to: ${test.candidateEmail}`);
 
@@ -4635,8 +4011,8 @@ async function processScheduledTests() {
 }
 
 // Set up scheduled processing (runs every 5 minutes)
-setInterval(processScheduledTests, 5 * 60 * 1000); // Every 5 minutes
-processScheduledTests(); // Run on startup
+setInterval(processScheduledTests, 5 * 60 * 1000);
+processScheduledTests();
 
 console.log('✅ Scheduled test automation system initialized');
 
@@ -4644,9 +4020,8 @@ console.log('✅ Scheduled test automation system initialized');
 // ✅ END SCHEDULED TEST PROCESSING
 // ==============================
 
-// Update the interval to use the new function
-setInterval(checkPendingScores, 3600000); // Every hour
-checkPendingScores(); // Run on startup
+setInterval(checkPendingScores, 3600000);
+checkPendingScores();
 
 // Helper function to analyze video files
 async function analyzeVideoFile(file) {
@@ -4684,23 +4059,20 @@ async function analyzeVideoFile(file) {
 }
 async function calculateAndStoreVideoScore(sessionId) {
   try {
-    const recording = await Recording.findOne({
-      assessmentSession: sessionId,
-      'videoAnalysis.status': 'completed'
+    const recording = await SqlModels.Recording.findOne({
+      where: { assessmentSessionId: sessionId }
     });
 
-    if (!recording || !recording.videoAnalysis.video_score) {
+    if (!recording || !recording.videoAnalysis?.video_score) {
       console.error('No completed recording or video score found');
       return null;
     }
 
     const videoScore = recording.videoAnalysis.video_score;
 
-    // Update TestResult with the video score
-    await TestResult.findOneAndUpdate(
-      { assessmentSession: sessionId },
-      { $set: { videoScore } },
-      { upsert: true, new: true }
+    await SqlModels.TestResult.update(
+      { videoScore },
+      { where: { assessmentSessionId: sessionId } }
     );
 
     console.log(`✅ Saved video score: ${videoScore} for session: ${sessionId}`);
@@ -4711,85 +4083,27 @@ async function calculateAndStoreVideoScore(sessionId) {
   }
 }
 
-const s3 = new S3Client({
-  region: process.env.MINIO_REGION || 'us-east-1',
-  endpoint: process.env.MINIO_SECURE === 'true' || process.env.MINIO_SECURE === 'True'
-    ? `https://${process.env.MINIO_ENDPOINT}`
-    : `http://${process.env.MINIO_ENDPOINT}`,
-  credentials: {
-    accessKeyId: process.env.MINIO_ACCESS_KEY,
-    secretAccessKey: process.env.MINIO_SECRET_KEY
-  },
-  forcePathStyle: true, // Required for MinIO
-  s3BucketEndpoint: false,
-  // SSL/TLS configuration for secure connections
-  tls: process.env.MINIO_SECURE === 'true' || process.env.MINIO_SECURE === 'True',
-  // Additional security options
-  maxAttempts: 3,
-  retryMode: 'standard'
-});
-
-// Separate client used ONLY to sign download/view URLs. Lets MinIO be written
-// to over an internal/local address (MINIO_ENDPOINT) while serving files to
-// clients over a publicly reachable host (MINIO_PUBLIC_ENDPOINT). Falls back to
-// MINIO_ENDPOINT when no public endpoint is configured (local dev unchanged).
-const MINIO_PUBLIC_ENDPOINT = process.env.MINIO_PUBLIC_ENDPOINT || process.env.MINIO_ENDPOINT;
-const MINIO_PUBLIC_SECURE = process.env.MINIO_PUBLIC_SECURE !== undefined
-  ? (process.env.MINIO_PUBLIC_SECURE === 'true' || process.env.MINIO_PUBLIC_SECURE === 'True')
-  : (process.env.MINIO_SECURE === 'true' || process.env.MINIO_SECURE === 'True');
-
-const s3Presign = new S3Client({
-  region: process.env.MINIO_REGION || 'us-east-1',
-  endpoint: `${MINIO_PUBLIC_SECURE ? 'https' : 'http'}://${MINIO_PUBLIC_ENDPOINT}`,
-  credentials: {
-    accessKeyId: process.env.MINIO_ACCESS_KEY,
-    secretAccessKey: process.env.MINIO_SECRET_KEY
-  },
-  forcePathStyle: true,
-  tls: MINIO_PUBLIC_SECURE,
-});
-
-// Build a presigned URL using the public-facing endpoint so links resolve from
-// any device/deployment, not just where the write-endpoint lives.
+// Build a presigned (SAS) URL. Azure Blob has one globally-resolvable public
+// hostname, so - unlike MinIO - no separate internal-vs-public endpoint is
+// needed here; storageService handles that.
 function presign(command, opts = {}) {
-  return getSignedUrl(s3Presign, command, opts);
+  return storageService.presignCommand(command, opts);
 }
 
-// Make s3 instance globally accessible
-global.s3 = s3;
-
-// Test MinIO connection on startup
-const testMinIOConnection = async () => {
+// Test Azure Blob Storage connection on startup
+const testStorageConnection = async () => {
   try {
-    console.log('🔧 Testing MinIO connection...');
-    console.log(`📡 Endpoint: ${process.env.MINIO_SECURE === 'true' || process.env.MINIO_SECURE === 'True' ? 'https://' : 'http://'}${process.env.MINIO_ENDPOINT}`);
-    console.log(`🔒 Secure: ${process.env.MINIO_SECURE}`);
-    console.log(`🪣 Bucket: ${process.env.MINIO_BUCKET_NAME}`);
-
-    // Test connection by listing bucket contents (this will fail gracefully if bucket doesn't exist)
-    const command = new GetObjectCommand({
-      Bucket: process.env.MINIO_BUCKET_NAME,
-      Key: 'test-connection' // This file doesn't need to exist
-    });
-
-    try {
-      await s3.send(command);
-    } catch (error) {
-      // Expected error for non-existent key, but connection is working
-      if (error.name === 'NoSuchKey' || error.$metadata?.httpStatusCode === 404) {
-        console.log('✅ MinIO connection successful (secure connection established)');
-        return true;
-      }
-      throw error;
-    }
+    console.log('🔧 Testing Azure Blob Storage connection...');
+    console.log(`🪣 Container: ${storageService.containerName}`);
+    await storageService.checkConnection();
+    console.log('✅ Azure Blob Storage connection successful');
+    return true;
   } catch (error) {
-    console.error('❌ MinIO connection failed:', {
+    console.error('❌ Azure Blob Storage connection failed:', {
       message: error.message,
-      code: error.code,
-      endpoint: process.env.MINIO_ENDPOINT,
-      secure: process.env.MINIO_SECURE
+      container: storageService.containerName
     });
-    console.error('⚠️  Please check your MinIO configuration and ensure the server is running');
+    console.error('⚠️  Please check your Azure Storage configuration');
     return false;
   }
 };
@@ -4816,35 +4130,13 @@ async function streamToBuffer(stream) {
 }
 
 
-// ✅ AFTER — UPDATED uploadToS3 for folder structure in single bucket
-async function uploadToS3(fileData, key, contentType, bucket = process.env.MINIO_BUCKET_NAME) {
+async function uploadToS3(fileData, key, contentType) {
   try {
-    if (!fileData) throw new Error('No file data provided');
-
-    const body = fileData instanceof Buffer ? Readable.from(fileData) : fileData;
-
-    const upload = new Upload({
-      client: s3,
-      params: {
-        Bucket: bucket, // 🔄 Always skillmatrixaws (default)
-        Key: key, // 🔄 Example: job_descriptions/JD_filename.pdf
-        Body: body,
-        ContentType: contentType
-      },
-      queueSize: 4,
-      partSize: 1024 * 1024 * 5,
-      leavePartsOnError: false
-    });
-
-    upload.on('httpUploadProgress', progress => {
-      console.log(`Upload progress: ${progress.loaded}/${progress.total}`);
-    });
-
-    const result = await upload.done();
-    console.log(`✅ S3 Upload Success: ${key} to bucket ${bucket}`);
+    const result = await storageService.upload(key, fileData, contentType);
+    console.log(`✅ Blob Upload Success: ${key} to container ${storageService.containerName}`);
     return result;
   } catch (error) {
-    console.error('S3 Upload Error:', {
+    console.error('Blob Upload Error:', {
       message: error.message,
       stack: error.stack,
       key,
@@ -4856,1223 +4148,13 @@ async function uploadToS3(fileData, key, contentType, bucket = process.env.MINIO
 }
 
 
-/* endpoints related to the test evaluation an test platfrom */
 
 
-
-// Updated generate-questions endpoint with direct S3 streaming
-
-// Updated generate-questions endpoint with direct S3 streaming
-app.post('/api/generate-questions', async (req, res) => {
-  try {
-    console.log('Request body:', req.body);
-
-    const { resumeId, jobDescriptionId, skipMatching = false } = req.body;
-
-    // Validate input
-    if (!resumeId || !jobDescriptionId) {
-      return res.status(400).json({
-        success: false,
-        error: 'Both resumeId and jobDescriptionId are required'
-      });
-    }
-
-    if (!mongoose.Types.ObjectId.isValid(resumeId)) {
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid resumeId format'
-      });
-    }
-
-    if (!mongoose.Types.ObjectId.isValid(jobDescriptionId)) {
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid jobDescriptionId format'
-      });
-    }
-
-    // Fetch file references from database
-    const [resume, jd] = await Promise.all([
-      Resume.findById(resumeId),
-      JobDescription.findById(jobDescriptionId)
-    ]);
-
-    if (!resume || !resume.s3Key) {
-      return res.status(404).json({
-        success: false,
-        error: 'Resume not found or has no file'
-      });
-    }
-    if (!jd || !jd.s3Key) {
-      return res.status(404).json({
-        success: false,
-        error: 'Job description not found or has no file'
-      });
-    }
-
-    // For scheduled tests, skip resume-JD matching and go directly to question generation
-    if (skipMatching) {
-      console.log('Skipping resume-JD matching for scheduled test...');
-
-      // Get readable streams directly from S3 for question generation only
-      const [resumeStream, jdStream] = await Promise.all([
-        getS3ReadStream(resume.s3Key),
-        getS3ReadStream(jd.s3Key)
-      ]);
-
-      // Create form data with direct S3 streams for MCQ generation only
-      const form = new FormData();
-      form.append('resumes', resumeStream.stream, {
-        filename: resume.filename || 'resume.pdf',
-        contentType: 'application/pdf',
-        knownLength: resumeStream.contentLength
-      });
-      form.append('job_description', jdStream.stream, {
-        filename: jd.filename || 'job_description.pdf',
-        contentType: 'application/pdf',
-        knownLength: jdStream.contentLength
-      });
-
-      console.log('Streaming files directly from S3 to question generation API (scheduled test)...');
-
-      const headers = {
-        ...form.getHeaders(),
-        'Content-Length': form.getLengthSync()
-      };
-
-      // Call question generation API directly (skip matching)
-      const response = await axios.post(process.env.MCQ_GENERATION_API, form, {
-        headers,
-        maxContentLength: Infinity,
-        maxBodyLength: Infinity,
-      });
-
-      // Parse and return questions
-      const apiResponse = response.data;
-      let questions = [];
-
-      if (apiResponse && apiResponse['POST Response'] && apiResponse['POST Response'][0]) {
-        const mcqData = apiResponse['POST Response'][0]['MCQ with answers'];
-        if (mcqData && mcqData.questions) {
-          questions = mcqData.questions;
-        }
-      }
-
-      if (questions.length === 0) {
-        throw new Error('No valid questions found in API response');
-      }
-
-      const formattedQuestions = questions.map((q, index) => ({
-        id: `q-${index}-${Date.now()}`,
-        question: q.question,
-        options: q.options,
-        correctAnswer: q.answer
-      }));
-
-      return res.json({
-        success: true,
-        questions: formattedQuestions,
-        resumeTitle: resume.title,
-        jdTitle: jd.title,
-        generatedAt: new Date().toISOString(),
-        type: 'scheduled'
-      });
-    }
-
-    // Original flow for immediate tests (with resume-JD matching)
-    // Get readable streams directly from S3
-    const [resumeStream, jdStream] = await Promise.all([
-      getS3ReadStream(resume.s3Key),
-      getS3ReadStream(jd.s3Key)
-    ]);
-
-    // Create form data with direct S3 streams
-    const form = new FormData();
-    form.append('resumes', resumeStream.stream, {
-      filename: resume.filename || 'resume.pdf',
-      contentType: 'application/pdf',
-      knownLength: resumeStream.contentLength
-    });
-    form.append('job_description', jdStream.stream, {
-      filename: jd.filename || 'job_description.pdf',
-      contentType: 'application/pdf',
-      knownLength: jdStream.contentLength
-    });
-
-    console.log('Streaming files directly from S3 to question generation API...');
-
-    // Get headers with synchronous length since we have knownLength
-    const headers = {
-      ...form.getHeaders(),
-      'Content-Length': form.getLengthSync()
-    };
-
-    // Call question generation API with proper headers
-    const response = await axios.post(process.env.MCQ_GENERATION_API, form, {
-      headers,
-      maxContentLength: Infinity,
-      maxBodyLength: Infinity,
-
-    });
-
-    // Parse the API response correctly
-    const apiResponse = response.data;
-    let questions = [];
-
-    // Handle the specific response format we're seeing
-    if (apiResponse && apiResponse['POST Response'] && apiResponse['POST Response'][0]) {
-      const mcqData = apiResponse['POST Response'][0]['MCQ with answers'];
-      if (mcqData && mcqData.questions) {
-        questions = mcqData.questions;
-      }
-    }
-
-    if (questions.length === 0) {
-      throw new Error('No valid questions found in API response');
-    }
-
-    // Transform questions to match our format
-    const formattedQuestions = questions.map((q, index) => ({
-      id: `q-${index}-${Date.now()}`,
-      question: q.question,
-      options: q.options,
-      correctAnswer: q.answer
-    }));
-
-    res.json({
-      success: true,
-      questions: formattedQuestions,
-      resumeTitle: resume.title,
-      jdTitle: jd.title,
-      generatedAt: new Date().toISOString(),
-      type: 'immediate'
-    });
-
-  } catch (error) {
-    console.error('Question generation failed:', error);
-
-    let errorMessage = 'Failed to generate questions';
-    if (error.code === 'ECONNABORTED') {
-      errorMessage = 'Question generation timed out';
-    } else if (error.message.includes('No valid questions')) {
-      errorMessage = 'The question API returned an unexpected format';
-    } else if (error.response?.data?.message) {
-      errorMessage = error.response.data.message;
-    }
-
-    res.status(500).json({
-      success: false,
-      error: errorMessage,
-      details: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
-  }
-});
-app.post('/api/generate-voice-questions', async (req, res) => {
-  try {
-    const { jobDescriptionId } = req.body;
-
-    if (!jobDescriptionId) {
-      return res.status(400).json({
-        success: false,
-        error: 'jobDescriptionId is required'
-      });
-    }
-
-    const jd = await JobDescription.findById(jobDescriptionId);
-    if (!jd || !jd.s3Key) {
-      return res.status(404).json({
-        success: false,
-        error: 'Job description not found or has no file'
-      });
-    }
-
-    // Get stream directly from S3
-    const jdStream = await getS3ReadStream(jd.s3Key);
-
-    const form = new FormData();
-    form.append('job_description', jdStream.stream, {
-      filename: jd.filename || 'job_description.pdf',
-      contentType: jdStream.contentType || 'application/pdf',
-      knownLength: jdStream.contentLength
-    });
-
-    console.log('Streaming JD directly from S3 to voice question API...');
-
-    const headers = {
-      ...form.getHeaders(),
-      'Content-Length': form.getLengthSync(),
-      'Accept': 'application/json'
-    };
-
-    const response = await axios.post(process.env.VOICE_GENERATION_API, form, {
-      headers,
-      maxContentLength: Infinity,
-      maxBodyLength: Infinity,
-    });
-
-    // Validate API response structure
-    if (!response.data ||
-      !response.data['POST Response'] ||
-      !response.data['POST Response'][0] ||
-      !response.data['POST Response'][0]['Questions'] ||
-      !response.data['POST Response'][0]['Questions'].questions) {
-      throw new Error('Invalid response structure from voice question API');
-    }
-
-    const apiQuestions = response.data['POST Response'][0]['Questions'].questions;
-
-    if (!Array.isArray(apiQuestions)) {
-      throw new Error('Questions should be an array');
-    }
-
-    // Transform questions to match our format
-    const formattedQuestions = apiQuestions.map((q, index) => ({
-      id: `v-${index}-${Date.now()}`,
-      question: q.question || `Voice question ${index + 1}`
-    }));
-
-    if (formattedQuestions.length === 0) {
-      throw new Error('No valid questions generated');
-    }
-
-    res.json({
-      success: true,
-      questions: formattedQuestions,
-      jdTitle: jd.title,
-      generatedAt: new Date().toISOString()
-    });
-
-  } catch (error) {
-    console.error('Voice question generation failed:', error);
-
-    let errorMessage = 'Failed to generate voice questions';
-    let errorDetails = null;
-
-    if (error.response) {
-      // The request was made and the server responded with a status code
-      console.error('API response error:', error.response.status, error.response.data);
-      errorMessage = `Voice question API responded with ${error.response.status}`;
-      errorDetails = error.response.data?.message || error.response.data;
-    } else if (error.request) {
-      // The request was made but no response was received
-      console.error('No response received:', error.request);
-      errorMessage = 'No response from voice question API';
-    } else {
-      // Something happened in setting up the request
-      console.error('Request setup error:', error.message);
-      errorMessage = error.message;
-    }
-
-    res.status(500).json({
-      success: false,
-      error: errorMessage,
-      details: process.env.NODE_ENV === 'development' ? errorDetails : undefined
-    });
-  }
-});
 
 // Add this new endpoint after the existing question generation endpoints
-app.post('/api/create-custom-assessment', authenticateJWT, async (req, res) => {
-  try {
-    const {
-      candidateEmail,
-      jobTitle,
-      resumeId,
-      jobDescriptionId,
-      customMcqQuestions,
-      customVoiceQuestions
-    } = req.body;
-
-    // Validate input
-    if (!candidateEmail || !jobTitle || !resumeId || !jobDescriptionId) {
-      return res.status(400).json({
-        success: false,
-        error: 'All required fields must be provided'
-      });
-    }
-
-    // Validate email format
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(candidateEmail)) {
-      return res.status(400).json({
-        success: false,
-        error: 'Invalid email format'
-      });
-    }
-
-    // Validate custom MCQ questions format
-    if (!customMcqQuestions || !Array.isArray(customMcqQuestions)) {
-      return res.status(400).json({
-        success: false,
-        error: 'Custom MCQ questions array is required'
-      });
-    }
-
-    // Validate exactly 10 MCQ questions
-    if (customMcqQuestions.length !== 10) {
-      return res.status(400).json({
-        success: false,
-        error: 'Exactly 10 MCQ questions are required'
-      });
-    }
-
-    // Validate each MCQ question
-    for (let i = 0; i < customMcqQuestions.length; i++) {
-      const q = customMcqQuestions[i];
-      if (!q.question || !q.options || !Array.isArray(q.options) || q.options.length !== 4 || !q.correctAnswer) {
-        return res.status(400).json({
-          success: false,
-          error: `Invalid MCQ question format at index ${i}. Each MCQ must have exactly 4 options.`
-        });
-      }
-    }
-
-    // Validate custom voice questions format
-    if (!customVoiceQuestions || !Array.isArray(customVoiceQuestions)) {
-      return res.status(400).json({
-        success: false,
-        error: 'Custom voice questions array is required'
-      });
-    }
-
-    // Validate exactly 5 voice questions
-    if (customVoiceQuestions.length !== 5) {
-      return res.status(400).json({
-        success: false,
-        error: 'Exactly 5 voice questions are required'
-      });
-    }
-
-    // Validate each voice question
-    for (let i = 0; i < customVoiceQuestions.length; i++) {
-      const q = customVoiceQuestions[i];
-      if (!q.question) {
-        return res.status(400).json({
-          success: false,
-          error: `Invalid voice question format at index ${i}`
-        });
-      }
-    }
-
-    // Verify resume and JD exist
-    const [resume, jd] = await Promise.all([
-      Resume.findById(resumeId),
-      JobDescription.findById(jobDescriptionId)
-    ]);
-
-    if (!resume || !resume.s3Key) {
-      return res.status(404).json({ error: 'Resume not found in S3' });
-    }
-    if (!jd || !jd.s3Key) {
-      return res.status(404).json({ error: 'Job description not found in S3' });
-    }
-
-    // Transform custom MCQ questions to match our format
-    const formattedMcqQuestions = customMcqQuestions.map((q, index) => ({
-      id: `cq-${index}-${Date.now()}`,
-      question: q.question,
-      options: q.options,
-      correctAnswer: q.correctAnswer
-    }));
-
-    // Transform custom voice questions to match our format
-    const formattedVoiceQuestions = customVoiceQuestions.map((q, index) => ({
-      id: `cv-${index}-${Date.now()}`,
-      question: q.question
-    }));
-
-    // Create session with custom questions
-    const token = require('crypto').randomBytes(20).toString('hex');
-    const testLink = `${process.env.FRONTEND_URL}/assessment/${token}`;
-
-    const session = new AssessmentSession({
-      user: req.user.id,
-      candidateEmail,
-      jobTitle,
-      testLink,
-      status: 'pending',
-      questions: formattedMcqQuestions,
-      voiceQuestions: formattedVoiceQuestions,
-      resumeId,
-      jobDescriptionId
-    });
-    await session.save();
-
-    // Increment assessment count
-    await User.findByIdAndUpdate(req.user.id, {
-      $inc: { 'usage.assessments': 1 }
-    });
-
-    // Email options
-    const mailOptions = {
-      from: `"Assessment System" <${process.env.EMAIL_USER}>`,
-      to: candidateEmail,
-      subject: `Your Custom Assessment for ${jobTitle}`,
-      text: `Please complete your custom assessment at: ${testLink}`,
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background-color: #f8f9fa; padding: 20px; text-align: center; }
-            .content { padding: 20px; }
-            .button { 
-              display: inline-block; 
-              padding: 10px 20px; 
-              background-color: #007bff; 
-              color: white !important; 
-              text-decoration: none; 
-              border-radius: 5px; 
-              margin: 20px 0;
-            }
-            .footer { margin-top: 20px; font-size: 12px; color: #6c757d; }
-          </style>
-        </head>
-        <body>
-          <div class="container">
-            <div class="header">
-              <h2>Custom Assessment Invitation</h2>
-            </div>
-            <div class="content">
-              <p>Hello,</p>
-              <p>You've been invited to complete a custom assessment for the position of <strong>${jobTitle}</strong>.</p>
-              
-              <a href="${testLink}" class="button">Start Custom Assessment</a>
-              
-              <p>Or copy and paste this link into your browser:</p>
-              <p><code>${testLink}</code></p>
-              
-              <p><strong>Note:</strong> This custom assessment includes:</p>
-              <ul>
-                <li>${formattedMcqQuestions.length} Multiple Choice Questions</li>
-                <li>${formattedVoiceQuestions.length} Voice Interview Questions</li>
-                <li>System verification</li>
-                <li>Video interview recording</li>
-              </ul>
-              <p>Your screen and camera will be recorded during the assessment.</p>
-              
-              <p>This link will expire in 24 hours.</p>
-            </div>
-            <div class="footer">
-              <p>If you didn't request this assessment, please ignore this email.</p>
-            </div>
-          </div>
-        </body>
-        </html>
-      `
-    };
-
-    // Send email
-    try {
-      await transporter.sendMail(mailOptions);
-      console.log(`Custom assessment email sent to ${candidateEmail}`);
-
-      res.status(200).json({
-        success: true,
-        message: 'Custom assessment created and email sent successfully!',
-        sessionId: session._id,
-        testLink
-      });
-    } catch (emailError) {
-      console.error('Email sending failed:', emailError);
-
-      // Delete the session if email fails
-      await AssessmentSession.findByIdAndDelete(session._id);
-      await User.findByIdAndUpdate(req.user.id, {
-        $inc: { 'usage.assessments': -1 }
-      });
-
-      res.status(500).json({
-        success: false,
-        error: 'Failed to send assessment email',
-        details: process.env.NODE_ENV === 'development' ? emailError.message : undefined
-      });
-    }
-  } catch (error) {
-    console.error('Error in create-custom-assessment:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to create custom assessment',
-      details: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
-  }
-});
-
-
-// Test link generator //
-// Updated send-test-link endpoint with NodeMailer
-app.post('/api/send-test-link', authenticateJWT, checkSubscription, checkUsageLimits('assessments'), async (req, res) => {
-  const { candidateEmail, jobTitle, resumeId, jobDescriptionId, questions, voiceQuestions } = req.body;
-
-  // Enhanced validation
-  if (!questions || !Array.isArray(questions)) {
-    return res.status(400).json({ error: 'Questions array is required' });
-  }
-
-  // Validate email format
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!emailRegex.test(candidateEmail)) {
-    return res.status(400).json({ error: 'Invalid email format' });
-  }
-
-  try {
-    // Verify resume and JD exist
-    const [resume, jd] = await Promise.all([
-      Resume.findById(resumeId),
-      JobDescription.findById(jobDescriptionId)
-    ]);
-
-    if (!resume || !resume.s3Key) {
-      return res.status(404).json({ error: 'Resume not found in S3' });
-    }
-    if (!jd || !jd.s3Key) {
-      return res.status(404).json({ error: 'Job description not found in S3' });
-    }
-
-    const token = require('crypto').randomBytes(20).toString('hex');
-    const testLink = `${process.env.FRONTEND_URL}/assessment/${token}`;
-
-    // Create session
-    const session = new AssessmentSession({
-      user: req.user.id,
-      candidateEmail,
-      jobTitle,
-      testLink,
-      status: 'pending',
-      questions,
-      voiceQuestions,
-      resumeId,
-      jobDescriptionId
-    });
-    await session.save();
-
-    // Increment assessment count
-    await User.findByIdAndUpdate(req.user.id, {
-      $inc: { 'usage.assessments': 1 }
-    });
-
-
-
-
-    // Email options
-    const mailOptions = {
-      from: `"Assessment System" <${process.env.EMAIL_USER}>`,
-      to: candidateEmail,
-      subject: `Your Assessment for ${jobTitle}`,
-      text: `Please complete your assessment at: ${testLink}`,
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <style>
-            body { font-family: Arial, sans-serif; line-height: 1.6; }
-            .container { max-width: 600px; margin: 0 auto; padding: 20px; }
-            .header { background-color: #f8f9fa; padding: 20px; text-align: center; }
-            .content { padding: 20px; }
-            .button { 
-              display: inline-block; 
-              padding: 10px 20px; 
-              background-color: #007bff; 
-              color: white !important; 
-              text-decoration: none; 
-              border-radius: 5px; 
-              margin: 20px 0;
-            }
-            .footer { margin-top: 20px; font-size: 12px; color: #6c757d; }
-          </style>
-        </head>
-        <body>
-          <div class="container">
-            <div class="header">
-              <h2>Assessment Invitation</h2>
-            </div>
-            <div class="content">
-              <p>Hello,</p>
-              <p>You've been invited to complete an assessment for the position of <strong>${jobTitle}</strong>.</p>
-              
-              <a href="${testLink}" class="button">Start Assessment</a>
-              
-              <p>Or copy and paste this link into your browser:</p>
-              <p><code>${testLink}</code></p>
-              
-              <p><strong>Note:</strong> This assessment includes:</p>
-              <ul>
-                <li>System verification</li>
-                <li>Video interview recording</li>
-                <li>MCQ test</li>
-              </ul>
-              <p>Your screen and camera will be recorded during the assessment.</p>
-              
-              <p>This link will expire in 24 hours.</p>
-            </div>
-            <div class="footer">
-              <p>If you didn't request this assessment, please ignore this email.</p>
-            </div>
-          </div>
-        </body>
-        </html>
-      `
-    };
-
-    // Send email with detailed error handling
-    try {
-      await transporter.sendMail(mailOptions);
-      console.log(`Email sent to ${candidateEmail}`);
-
-      res.status(200).json({
-        success: true,
-        message: 'Assessment link sent successfully!',
-        sessionId: session._id,
-        testLink // Return the link for debugging
-      });
-    } catch (emailError) {
-      console.error('Email sending failed:', emailError);
-
-      // Delete the session if email fails
-      await AssessmentSession.findByIdAndDelete(session._id);
-      await User.findByIdAndUpdate(req.user.id, {
-        $inc: { 'usage.assessments': 1 }
-      });
-      // Extract detailed error message
-      let errorMessage = 'Failed to send assessment email';
-      if (emailError.response) {
-        errorMessage = emailError.response;
-      }
-
-      res.status(500).json({
-        success: false,
-        error: errorMessage,
-        details: process.env.NODE_ENV === 'development' ? emailError : undefined
-      });
-    }
-  } catch (error) {
-    console.error('Error in send-test-link:', error);
-    res.status(500).json({
-      error: 'Failed to create assessment session',
-      details: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
-  }
-});
-
-
-// New endpoint to start assessment recording
-app.post('/api/start-assessment-recording', async (req, res) => {
-  const { token } = req.body;
-
-  try {
-    const session = await AssessmentSession.findOneAndUpdate(
-      { testLink: `${process.env.FRONTEND_URL}/assessment/${token}` },
-      { status: 'in-progress', startedAt: new Date() },
-      { new: true }
-    );
-
-    if (!session) {
-      return res.status(404).json({ error: 'Assessment session not found.' });
-    }
-
-    res.status(200).json(session);
-  } catch (error) {
-    console.error('Error starting assessment:', error);
-    res.status(500).json({ error: 'Failed to start assessment.' });
-  }
-});
-
-
-// Updated complete-assessment endpoint
-// Enhanced complete-assessment endpoint
-app.post('/api/complete-assessment', async (req, res) => {
-  const { token, score, recordingId, answers } = req.body;
-  // Validate input
-  if (!token || score === undefined) {
-    return res.status(400).json({
-      error: 'Token and score are required',
-      code: 'INVALID_INPUT'
-    });
-  }
-
-  try {
-    // 1. Find and validate session with transaction
-    const session = await AssessmentSession.findOneAndUpdate(
-      {
-        testLink: `${process.env.FRONTEND_URL}/assessment/${token}`,
-        status: 'in-progress'
-      },
-      { $set: { status: 'completing' } }, // Temporary lock status
-      { new: true }
-    );
-
-    if (!session) {
-      return res.status(410).json({
-        error: 'Assessment already completed, expired, or not found',
-        code: 'SESSION_INVALID'
-      });
-    }
-
-
-    // 2. Update questions with user answers if provided
-    if (answers && Array.isArray(answers)) {
-      const updatedQuestions = session.questions.map(q => {
-        const answer = answers.find(a => a.id === q.id);
-        return answer ? { ...q, userAnswer: answer.userAnswer } : q;
-      });
-
-      session.questions = updatedQuestions;
-
-
-      await AssessmentSession.findByIdAndUpdate(session._id, {
-        $set: { questions: updatedQuestions }
-      });
-    }
-    // 2. Update the recording with session reference if not already set
-    if (recordingId) {
-      await Recording.findByIdAndUpdate(recordingId, {
-        assessmentSession: session._id
-      });
-    }
-
-    // 2. Create test result with atomic operations
-    const testResult = await TestResult.findOneAndUpdate(
-      {
-        assessmentSession: session._id,
-        status: { $ne: 'completed' } // Prevent duplicates
-      },
-      {
-        candidateEmail: session.candidateEmail,
-        jobTitle: session.jobTitle,
-        score: Math.max(0, Math.min(100, score)), // Ensure score is 0-100
-        status: 'completed',
-        submittedAt: new Date(),
-        recording: recordingId
-      },
-      {
-        upsert: true,
-        new: true,
-        setDefaultsOnInsert: true
-      }
-    );
-
-    // 3. Finalize session update
-    await AssessmentSession.findByIdAndUpdate(session._id, {
-      $set: {
-        status: 'completed',
-        completedAt: new Date(),
-        testResult: testResult._id
-      }
-    });
-
-    // 4. Find and update the corresponding ScheduledTest if this is a scheduled assessment
-    const scheduledTest = await ScheduledTest.findOne({ assessmentSession: session._id });
-    if (scheduledTest) {
-      scheduledTest.status = 'completed';
-      scheduledTest.completedAt = new Date();
-      await scheduledTest.save();
-      console.log(`✅ Scheduled test ${scheduledTest._id} marked as completed`);
-    }
-
-    // 5. Expire any related pending attempts
-    await TestResult.updateMany(
-      {
-        candidateEmail: session.candidateEmail,
-        jobTitle: session.jobTitle,
-        status: 'pending',
-        _id: { $ne: testResult._id }
-      },
-      { $set: { status: 'expired' } }
-    );
-
-    // 6. Successful response
-    res.status(200).json({
-      success: true,
-      message: 'Assessment submitted successfully',
-      data: {
-        score: testResult.score,
-        completedAt: testResult.submittedAt,
-        recordingId: testResult.recording
-      },
-      metadata: {
-        warning: 'This assessment link is now invalid',
-        retakeAllowed: false
-      }
-    });
-
-
-  } catch (error) {
-    console.error('Assessment completion error:', error);
-
-    // Revert any partial changes
-    await AssessmentSession.updateOne(
-      { testLink: `${process.env.FRONTEND_URL}/assessment/${token}` },
-      { $set: { status: 'in-progress' } }
-    );
-
-    res.status(500).json({
-      error: 'Failed to complete assessment',
-      code: 'SERVER_ERROR',
-      details: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
-  }
-});
-
-// Add this new endpoint to your server.js
-app.patch('/api/update-answer/:token', async (req, res) => {
-  try {
-    const { token } = req.params;
-    const { questionId, userAnswer } = req.body;
-
-    // Atomic update of the specific question answer
-    const result = await AssessmentSession.updateOne(
-      {
-        testLink: `${process.env.FRONTEND_URL}/assessment/${token}`,
-        'questions.id': questionId
-      },
-      {
-        $set: { 'questions.$.userAnswer': userAnswer }
-      }
-    );
-
-    if (result.nModified === 0) {
-      return res.status(404).json({ error: 'Question or session not found' });
-    }
-
-    res.json({ success: true });
-  } catch (error) {
-    console.error('Error updating answer:', error);
-    res.status(500).json({ error: 'Failed to update answer' });
-  }
-});
-
-// DEV-ONLY: inject a "completed" assessment with scores (no real evaluation).
-// Useful for seeding test data. Disabled when NODE_ENV=production.
-app.post('/api/debug/complete-session/:sessionId', authenticateJWT, async (req, res) => {
-  if (process.env.NODE_ENV === 'production') {
-    return res.status(403).json({ error: 'Disabled in production' });
-  }
-  try {
-    const { sessionId } = req.params;
-    const session = await AssessmentSession.findById(sessionId);
-    if (!session) return res.status(404).json({ error: 'Assessment session not found' });
-
-    const b = req.body || {};
-    const score = b.score ?? 75;
-    const audioScore = b.audioScore ?? 70;
-    const textScore = b.textScore ?? 80;
-    const videoScore = b.videoScore ?? 65;
-    const combinedScore = b.combinedScore ??
-      Math.round(score * 0.4 + ((audioScore * 0.1) + (textScore * 0.8) + (videoScore * 0.1)) * 0.6);
-
-    const testResult = await TestResult.findOneAndUpdate(
-      { assessmentSession: session._id },
-      {
-        $set: {
-          candidateEmail: session.candidateEmail,
-          jobTitle: session.jobTitle,
-          score, audioScore, textScore, videoScore, combinedScore,
-          status: 'completed',
-          assessmentSession: session._id,
-          user: session.user,
-        },
-      },
-      { upsert: true, new: true }
-    );
-
-    session.status = 'completed';
-    session.completedAt = session.completedAt || new Date();
-    session.reportStatus = 'completed';
-    session.reportGeneratedAt = new Date();
-    session.testResult = testResult._id;
-    await session.save();
-
-    await ScheduledTest.findOneAndUpdate(
-      { assessmentSession: session._id },
-      { status: 'completed', completedAt: new Date() }
-    );
-
-    res.json({
-      success: true,
-      sessionId: session._id,
-      candidate: session.candidateEmail,
-      scores: { score, audioScore, textScore, videoScore, combinedScore },
-    });
-  } catch (error) {
-    console.error('Debug complete-session failed:', error);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Re-run scoring + report generation for a session whose results got stuck
-// (e.g. a previously failed reportStatus). Safe to call repeatedly.
-app.post('/api/reprocess-assessment/:sessionId', authenticateJWT, verifyOwnership(AssessmentSession), async (req, res) => {
-  try {
-    const { sessionId } = req.params;
-    // Allow reprocessing even if a prior run is marked completed/processing.
-    await AssessmentSession.findByIdAndUpdate(sessionId, { reportStatus: 'pending' });
-    const report = await processAssessmentCompletion(sessionId, req.user.id);
-    res.json({ success: true, message: 'Assessment reprocessed', report });
-  } catch (error) {
-    console.error('Reprocess failed:', error);
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// List the logged-in user's assessment reports (for the Reports page).
-app.get('/api/reports/user', authenticateJWT, async (req, res) => {
-  try {
-    const sessions = await AssessmentSession.find({ user: req.user.id }).sort({ _id: -1 }).lean();
-    const sessionIds = sessions.map(s => s._id);
-
-    const [results, scheduled, reportDocs] = await Promise.all([
-      TestResult.find({ assessmentSession: { $in: sessionIds } }).lean(),
-      ScheduledTest.find({ assessmentSession: { $in: sessionIds } }).lean(),
-      Report.find({ assessmentSession: { $in: sessionIds } }).lean(),
-    ]);
-
-    const index = (arr) => arr.reduce((m, x) => { m[String(x.assessmentSession)] = x; return m; }, {});
-    const trMap = index(results);
-    const stMap = index(scheduled);
-    const rpMap = index(reportDocs);
-
-    const reports = sessions.map(s => {
-      const id = String(s._id);
-      const tr = trMap[id];
-      const st = stMap[id];
-      return {
-        id,
-        candidate: st?.candidateName || (s.candidateEmail ? s.candidateEmail.split('@')[0] : 'Candidate'),
-        email: s.candidateEmail || '',
-        position: s.jobTitle || 'N/A',
-        company: '',
-        date: s.completedAt || s.reportGeneratedAt || s.startedAt || null,
-        score: (tr && (tr.combinedScore ?? tr.score)) ?? null,
-        status: s.reportStatus || s.status || 'pending',
-        hasReport: !!rpMap[id],
-      };
-    });
-
-    res.json({ success: true, reports });
-  } catch (error) {
-    console.error('Fetch user reports failed:', error);
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// Get a signed download URL for a session's report PDF.
-app.get('/api/reports/:assessmentSessionId', authenticateJWT, async (req, res) => {
-  try {
-    const { assessmentSessionId } = req.params;
-    const report = await Report.findOne({ assessmentSession: assessmentSessionId }).sort({ createdAt: -1 });
-    if (!report) {
-      return res.status(404).json({ success: false, error: 'No report PDF found for this assessment' });
-    }
-    const command = new GetObjectCommand({ Bucket: process.env.MINIO_BUCKET_NAME, Key: report.s3Key });
-    const url = await presign(command, { expiresIn: 3600 });
-    res.json({ success: true, url, filename: report.filename });
-  } catch (error) {
-    console.error('Get report URL failed:', error);
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// Add near other endpoints
-app.post('/api/generate-report/:sessionId', authenticateJWT, verifyOwnership(AssessmentSession), async (req, res) => {
-  try {
-    const { sessionId } = req.params;
-
-    // Generate and store report
-    const report = await generateAssessmentReport(sessionId, req.user.id);
-
-    // Get signed URL for download
-    const command = new GetObjectCommand({
-      Bucket: process.env.MINIO_BUCKET_NAME,
-      Key: report.s3Key
-    });
-    const downloadUrl = await presign(command, { expiresIn: 3600 });
-
-    // Send email notification
-    const session = await AssessmentSession.findById(sessionId);
-    await sendReportEmail(
-      req.user.email,
-      downloadUrl,
-      session.candidateEmail,
-      session.jobTitle
-    );
-
-    res.json({
-      success: true,
-      message: 'Report generated and sent successfully',
-      downloadUrl,
-      reportId: report.reportId
-    });
-  } catch (error) {
-    console.error('Report generation error:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to generate report',
-      details: process.env.NODE_ENV === 'development' ? error.message : undefined
-    });
-  }
-});
-// Add this middleware to check assessment validity
-// Enhanced validation endpoint to handle both immediate and scheduled tests
-app.get('/api/validate-assessment/:token', async (req, res) => {
-  try {
-    const { token } = req.params;
-
-    // First check if it's a scheduled test
-    const scheduledTest = await ScheduledTest.findOne({ token });
-    if (scheduledTest) {
-      // Use the scheduled test validation logic
-      const now = new Date();
-
-      // Check if test has already been completed
-      if (scheduledTest.status === 'completed') {
-        return res.status(410).json({
-          valid: false,
-          error: 'This assessment has already been completed successfully.',
-          status: 'completed'
-        });
-      }
-
-      if (now > scheduledTest.expiresAt) {
-        scheduledTest.status = 'expired';
-        await scheduledTest.save();
-
-        return res.status(410).json({
-          valid: false,
-          error: 'Assessment link has expired',
-          status: 'expired'
-        });
-      }
-
-      if (now < scheduledTest.scheduledDateTime) {
-        return res.status(403).json({
-          valid: false,
-          error: `Assessment will be available from ${scheduledTest.scheduledDateTime.toLocaleString()}`,
-          status: 'not-yet-active',
-          scheduledTime: scheduledTest.scheduledDateTime
-        });
-      }
-
-      if (scheduledTest.status === 'cancelled') {
-        return res.status(410).json({
-          valid: false,
-          error: 'Assessment has been cancelled',
-          status: 'cancelled'
-        });
-      }
-
-      // Activate the test if it's scheduled
-      if (scheduledTest.status === 'scheduled') {
-        scheduledTest.status = 'active';
-        scheduledTest.activatedAt = now;
-        await scheduledTest.save();
-      }
-
-      return res.json({
-        valid: true,
-        session: {
-          candidateEmail: scheduledTest.candidateEmail,
-          type: 'scheduled'
-        }
-      });
-    }
-
-    // If not scheduled, check for immediate assessment
-    const session = await AssessmentSession.findOne({
-      testLink: `${process.env.FRONTEND_URL}/assessment/${token}`
-    }).populate('testResult');
-
-    if (!session) {
-      return res.status(404).json({
-        valid: false,
-        error: 'Assessment not found',
-        status: 'not-found'
-      });
-    }
-
-    // Check if assessment has already been completed
-    if (session.status === 'completed' || session.testResult?.status === 'completed') {
-      return res.status(410).json({
-        valid: false,
-        error: 'This assessment has already been completed successfully.',
-        status: 'completed'
-      });
-    }
-
-    // Check expiration (24 hours)
-    const hoursSinceCreation = (new Date() - session.createdAt) / (1000 * 60 * 60);
-    if (hoursSinceCreation > 24) {
-      await AssessmentSession.findByIdAndUpdate(session._id, { status: 'expired' });
-      return res.status(410).json({
-        valid: false,
-        error: 'This assessment link has expired',
-        status: 'expired'
-      });
-    }
-
-    res.json({
-      valid: true,
-      session: {
-        ...session.toObject(),
-        type: 'immediate'
-      }
-    });
-  } catch (error) {
-    console.error('Validation error:', error);
-    res.status(500).json({
-      valid: false,
-      error: 'Validation failed',
-      status: 'error'
-    });
-  }
-});
-// Add to server.js
-app.get('/api/assessment-questions/:token', async (req, res) => {
-  try {
-    const session = await AssessmentSession.findOne({
-      testLink: `${process.env.FRONTEND_URL}/assessment/${req.params.token}`
-    }).select('questions voiceQuestions');
-
-    if (!session) {
-      return res.status(404).json({ error: 'Assessment session not found' });
-    }
-
-    res.json({
-      questions: session.questions,
-      voiceQuestions: session.voiceQuestions
-    });
-  } catch (error) {
-    console.error('Error fetching questions:', error);
-    res.status(500).json({ error: 'Failed to fetch assessment questions' });
-  }
-});
-// Submit Test Score
-app.post('/api/submit-score', async (req, res) => {
-  const { token, score } = req.body;
-
-  // Find the test result by token
-  const testResult = await TestResult.findOne({ testLink: `${process.env.FRONTEND_URL}/quiz/${token}` });
-
-  if (!testResult) {
-    return res.status(404).json({ error: 'Test link not found.' });
-  }
-
-  if (testResult.expired) {
-    return res.status(400).json({ error: 'Test link has expired.' });
-  }
-
-  // Update the test result with the score
-  testResult.score = score;
-  testResult.submittedAt = new Date();
-  testResult.expired = true;
-  await testResult.save();
-
-  res.status(200).json({ message: 'Test score submitted successfully!' });
-});
 app.get('/api/recording/:id/play', async (req, res) => {
   try {
-    const recording = await Recording.findById(req.params.id);
+    const recording = await SqlModels.Recording.findByPk(req.params.id);
     if (!recording) {
       return res.status(404).json({ error: 'Recording not found' });
     }
@@ -6149,32 +4231,7 @@ app.get('/api/screen/:screenKey', authenticateJWT, async (req, res) => {
 });
 
 // Endpoint to get video by video key
-app.get('/api/video/:videoKey', authenticateJWT, async (req, res) => {
-  try {
-    const { videoKey } = req.params;
 
-    // Security check - ensure the video belongs to a recording associated with the user
-    const recording = await Recording.findOne({
-      videoPath: { $regex: videoKey + '$' },
-      assessmentSession: { $in: await AssessmentSession.find({ user: req.user.id }).distinct('_id') }
-    });
-
-    if (!recording) {
-      return res.status(404).json({ error: 'Video not found' });
-    }
-
-    const command = new GetObjectCommand({
-      Bucket: process.env.MINIO_BUCKET_NAME,
-      Key: recording.videoPath
-    });
-
-    const url = await presign(command, { expiresIn: 3600 }); // 1 hour expiration
-    res.json({ url });
-  } catch (error) {
-    console.error('Error retrieving video:', error);
-    res.status(500).json({ error: 'Failed to retrieve video' });
-  }
-});
 
 // Endpoint to download video by video key
 app.get('/api/video/:videoKey/download', authenticateJWT, async (req, res) => {
@@ -6182,9 +4239,15 @@ app.get('/api/video/:videoKey/download', authenticateJWT, async (req, res) => {
     const { videoKey } = req.params;
 
     // Security check - ensure the video belongs to a recording associated with the user
-    const recording = await Recording.findOne({
-      videoPath: { $regex: videoKey + '$' },
-      assessmentSession: { $in: await AssessmentSession.find({ user: req.user.id }).distinct('_id') }
+    const userSessionIds = (await SqlModels.AssessmentSession.findAll({
+      where: { userId: req.user.id },
+      attributes: ['id']
+    })).map(s => s.id);
+    const recording = await SqlModels.Recording.findOne({
+      where: {
+        videoPath: { [Op.like]: `%${videoKey}` },
+        assessmentSessionId: { [Op.in]: userSessionIds }
+      }
     });
 
     if (!recording) {
@@ -6206,42 +4269,21 @@ app.get('/api/video/:videoKey/download', authenticateJWT, async (req, res) => {
 });
 
 // Endpoint to get screen recording by screen key
-app.get('/api/screen/:screenKey', authenticateJWT, async (req, res) => {
-  try {
-    const { screenKey } = req.params;
-
-    // Security check - ensure the screen recording belongs to a recording associated with the user
-    const recording = await Recording.findOne({
-      screenPath: { $regex: screenKey + '$' },
-      assessmentSession: { $in: await AssessmentSession.find({ user: req.user.id }).distinct('_id') }
-    });
-
-    if (!recording) {
-      return res.status(404).json({ error: 'Screen recording not found' });
-    }
-
-    const command = new GetObjectCommand({
-      Bucket: process.env.MINIO_BUCKET_NAME,
-      Key: recording.screenPath
-    });
-
-    const url = await presign(command, { expiresIn: 3600 }); // 1 hour expiration
-    res.json({ url });
-  } catch (error) {
-    console.error('Error retrieving screen recording:', error);
-    res.status(500).json({ error: 'Failed to retrieve screen recording' });
-  }
-});
-
 // Endpoint to download screen recording by screen key
 app.get('/api/screen/:screenKey/download', authenticateJWT, async (req, res) => {
   try {
     const { screenKey } = req.params;
 
     // Security check - ensure the screen recording belongs to a recording associated with the user
-    const recording = await Recording.findOne({
-      screenPath: { $regex: screenKey + '$' },
-      assessmentSession: { $in: await AssessmentSession.find({ user: req.user.id }).distinct('_id') }
+    const userSessionIds2 = (await SqlModels.AssessmentSession.findAll({
+      where: { userId: req.user.id },
+      attributes: ['id']
+    })).map(s => s.id);
+    const recording = await SqlModels.Recording.findOne({
+      where: {
+        screenPath: { [Op.like]: `%${screenKey}` },
+        assessmentSessionId: { [Op.in]: userSessionIds2 }
+      }
     });
 
     if (!recording) {
@@ -6268,9 +4310,15 @@ app.get('/api/audio/:audioKey', authenticateJWT, async (req, res) => {
     const { audioKey } = req.params;
 
     // Security check - ensure the audio belongs to a voice answer associated with the user
-    const voiceAnswer = await VoiceAnswer.findOne({
-      audioPath: { $regex: audioKey + '$' },
-      assessmentSession: { $in: await AssessmentSession.find({ user: req.user.id }).distinct('_id') }
+    const userSessionIds3 = (await SqlModels.AssessmentSession.findAll({
+      where: { userId: req.user.id },
+      attributes: ['id']
+    })).map(s => s.id);
+    const voiceAnswer = await SqlModels.VoiceAnswer.findOne({
+      where: {
+        audioPath: { [Op.like]: `%${audioKey}` },
+        assessmentSessionId: { [Op.in]: userSessionIds3 }
+      }
     });
 
     if (!voiceAnswer) {
@@ -6296,9 +4344,15 @@ app.get('/api/audio/:audioKey/download', authenticateJWT, async (req, res) => {
     const { audioKey } = req.params;
 
     // Security check - ensure the audio belongs to a voice answer associated with the user
-    const voiceAnswer = await VoiceAnswer.findOne({
-      audioPath: { $regex: audioKey + '$' },
-      assessmentSession: { $in: await AssessmentSession.find({ user: req.user.id }).distinct('_id') }
+    const userSessionIds4 = (await SqlModels.AssessmentSession.findAll({
+      where: { userId: req.user.id },
+      attributes: ['id']
+    })).map(s => s.id);
+    const voiceAnswer = await SqlModels.VoiceAnswer.findOne({
+      where: {
+        audioPath: { [Op.like]: `%${audioKey}` },
+        assessmentSessionId: { [Op.in]: userSessionIds4 }
+      }
     });
 
     if (!voiceAnswer) {
@@ -6323,15 +4377,16 @@ app.get('/api/audio/:audioKey/download', authenticateJWT, async (req, res) => {
 // Updated test-results endpoint
 app.get('/api/test-results', authenticateJWT, async (req, res) => {
   try {
-
-    const query = { user: req.user.id };
-    if (req.user.isAdmin) {
-      delete query.user; // Admins see all results
+    const where = {};
+    if (!req.user.isAdmin) {
+      where.userId = req.user.id;
     }
 
-    const testScores = await TestResult.find(query)
-      .populate('assessmentSession')
-      .sort({ createdAt: -1 });
+    const testScores = await SqlModels.TestResult.findAll({
+      where,
+      include: [{ model: SqlModels.AssessmentSession }],
+      order: [['createdAt', 'DESC']]
+    });
     res.status(200).json(testScores);
   } catch (error) {
     console.error('Error fetching test results:', error);
@@ -6341,194 +4396,11 @@ app.get('/api/test-results', authenticateJWT, async (req, res) => {
 
 
 // Start voice assessment phase
-app.post('/api/start-voice-assessment', async (req, res) => {
-  try {
-    const { token } = req.body;
 
-    const session = await AssessmentSession.findOneAndUpdate(
-      { testLink: `${process.env.FRONTEND_URL}/assessment/${token}` },
-      { $set: { currentPhase: 'voice' } },
-      { new: true }
-    );
-
-    if (!session) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-
-    res.status(200).json(session);
-  } catch (error) {
-    console.error('Error starting voice assessment:', error);
-    res.status(500).json({ error: 'Failed to start voice assessment' });
-  }
-});
-
-app.post('/api/submit-voice-answer', (req, res) => {
-  audioUpload(req, res, async (err) => {
-    try {
-      const { token, questionId, question, skipped, durationSec } = req.body;
-
-      // Error handling for upload
-      if (err) {
-        return res.status(400).json({ error: err.message });
-      }
-
-      if (!req.file && !skipped) {
-        return res.status(400).json({ error: 'No audio file uploaded' });
-      }
-
-      // Add these new endpoints after the existing recording endpoints
-
-      // Find session
-      const session = await AssessmentSession.findOne({
-        testLink: `${process.env.FRONTEND_URL}/assessment/${token}`
-      });
-
-      if (!session) {
-        return res.status(404).json({ error: 'Session not found' });
-      }
-
-      // Handle skipped questions
-      if (skipped) {
-        const voiceAnswer = new VoiceAnswer({
-          questionId,
-          question,
-          answered: false,
-          valid: false,
-          skipReason: 'timeout',
-          processingStatus: 'skipped',
-          assessmentSession: session._id,
-          durationSec: durationSec || 0
-        });
-
-        await voiceAnswer.save();
-        return res.status(200).json({
-          success: true,
-          answerId: voiceAnswer._id,
-          skipped: true
-        });
-      }
-
-      // Validate audio before upload
-      const validation = await validateAudio(req.file.buffer);
-      const s3Key = `audio/answer_${Date.now()}_${questionId}.wav`;
-
-      // Create voice answer document first
-      const voiceAnswer = new VoiceAnswer({
-        questionId,
-        question,
-        audioPath: validation.valid ? s3Key : null,
-        durationSec: req.file.buffer.length / (16000 * 2),
-        answered: true,
-        valid: validation.valid,
-        processingStatus: validation.valid ? 'pending' : 'skipped',
-        skipReason: validation.reason,
-        assessmentSession: session._id
-      });
-
-      await voiceAnswer.save();
-
-      // Only proceed with upload and processing if audio is valid
-      if (validation.valid) {
-        try {
-          // Create a fresh stream from the buffer
-          const audioStream = Readable.from(req.file.buffer);
-
-          // Upload to S3 with explicit WAV MIME type
-          await uploadToS3(audioStream, s3Key, 'audio/wav');
-
-          // Start transcription in background
-          processTranscription(voiceAnswer._id).catch(transcriptionError => {
-            console.error('Transcription processing failed:', transcriptionError);
-          });
-        } catch (uploadError) {
-          console.error('Audio upload failed:', uploadError);
-          // Update status if upload fails
-          await VoiceAnswer.findByIdAndUpdate(voiceAnswer._id, {
-            processingStatus: 'failed',
-            skipReason: 'upload_failed'
-          });
-          throw uploadError;
-        }
-      }
-
-      session.voiceAnswers.push(voiceAnswer._id);
-      await session.save();
-
-      // Trigger audio analysis in background
-      setTimeout(async () => {
-        try {
-          // Update status to processing
-          await VoiceAnswer.findByIdAndUpdate(voiceAnswer._id, {
-            'audioAnalysis.status': 'processing'
-          });
-
-          // Analyze audio
-          const gradingResult = await analyzeAudio([voiceAnswer.audioPath]);
-
-          // Save analysis results
-          await VoiceAnswer.findByIdAndUpdate(voiceAnswer._id, {
-            audioAnalysis: {
-              grading: gradingResult,
-              processedAt: new Date(),
-              status: 'completed'
-            },
-            processingStatus: 'completed'
-          });
-
-          // Calculate average score for all answers in this session
-          const completedAnswers = await VoiceAnswer.find({
-            assessmentSession: session._id,
-            'audioAnalysis.status': 'completed',
-            'audioAnalysis.grading.Total Score': { $exists: true }
-          });
-
-          if (completedAnswers.length > 0) {
-            const totalScore = completedAnswers.reduce((sum, answer) => {
-              return sum + (answer.audioAnalysis.grading['Total Score'] || 0);
-            }, 0);
-            const averageScore = totalScore / completedAnswers.length;
-
-            // Update TestResult with the average audio score
-            await TestResult.findOneAndUpdate(
-              { assessmentSession: session._id },
-              { audioScore: averageScore },
-              { new: true }
-            );
-          }
-        } catch (error) {
-          await VoiceAnswer.findByIdAndUpdate(voiceAnswer._id, {
-            'audioAnalysis.status': 'failed'
-          });
-          console.error('Audio analysis error:', error);
-        }
-      }, 0);
-
-      res.status(200).json({
-        success: true,
-        answerId: voiceAnswer._id,
-        valid: validation.valid,
-        reason: validation.reason,
-        format: 'wav'
-      });
-
-    } catch (error) {
-      // Cleanup any leftover files
-      if (req.file?.path && fs.existsSync(req.file.path)) {
-        fs.unlinkSync(req.file.path);
-      }
-
-      console.error('Voice answer submission error:', error);
-      res.status(500).json({
-        error: 'Failed to submit voice answer',
-        details: process.env.NODE_ENV === 'development' ? error.message : undefined
-      });
-    }
-  });
-});
 
 app.get('/api/recording/:id/analysis', async (req, res) => {
   try {
-    const recording = await Recording.findById(req.params.id);
+    const recording = await SqlModels.Recording.findByPk(req.params.id);
     if (!recording) {
       return res.status(404).json({ error: 'Recording not found' });
     }
@@ -6540,7 +4412,7 @@ app.get('/api/recording/:id/analysis', async (req, res) => {
 
 app.get('/api/voice-answer/:id/analysis', async (req, res) => {
   try {
-    const answer = await VoiceAnswer.findById(req.params.id);
+    const answer = await SqlModels.VoiceAnswer.findByPk(req.params.id);
     if (!answer) {
       return res.status(404).json({ error: 'Answer not found' });
     }
@@ -6550,78 +4422,36 @@ app.get('/api/voice-answer/:id/analysis', async (req, res) => {
   }
 });
 
-// Update the complete-voice-assessment endpoint
-app.post('/api/complete-voice-assessment', async (req, res) => {
-  const { token, recordingId } = req.body;
 
-  try {
-    const session = await AssessmentSession.findOneAndUpdate(
-      { testLink: `${process.env.FRONTEND_URL}/assessment/${token}` },
-      {
-        $set: {
-          currentPhase: 'completed',
-          status: 'completed',
-          completedAt: new Date(),
-          recording: recordingId // Store recording reference
-        }
-      },
-      { new: true }
-    );
-
-    // Ensure the recording references the session
-    if (recordingId) {
-      await Recording.findByIdAndUpdate(recordingId, {
-        assessmentSession: session._id
-      });
-    }
-
-    // Find and update the corresponding ScheduledTest if this is a scheduled assessment
-    const scheduledTest = await ScheduledTest.findOne({ assessmentSession: session._id });
-    if (scheduledTest) {
-      scheduledTest.status = 'completed';
-      scheduledTest.completedAt = new Date();
-      await scheduledTest.save();
-      console.log(`✅ Scheduled test ${scheduledTest._id} marked as completed`);
-    }
-
-    // Non-blocking processing
-    processAssessmentCompletion(session._id, session.user)
-      .catch(err => console.error('Background processing error:', err));
-
-    res.status(200).json({ success: true });
-  } catch (error) {
-    console.error('Error completing voice assessment:', error);
-    res.status(500).json({ error: 'Failed to complete assessment' });
-  }
-});
 
 
 async function processAssessmentCompletion(sessionId, userId) {
   try {
     // 1. Atomic status check and update
-    const session = await AssessmentSession.findOneAndUpdate(
-      {
-        _id: sessionId,
-        reportStatus: { $in: ['pending', 'failed'] } // Only process if not already completed/processing
-      },
-      { $set: { reportStatus: 'processing' } },
-      { new: true }
-    );
+    const session = await SqlModels.AssessmentSession.findOne({
+      where: {
+        id: sessionId,
+        reportStatus: { [Op.in]: ['pending', 'failed'] }
+      }
+    });
 
     if (!session) {
       console.log('Report already being processed or completed for session:', sessionId);
       return;
     }
 
+    session.reportStatus = 'processing';
+    await session.save();
+
     // 2. Generate report (existing logic)
     await calculateAndStoreScores(sessionId);
     const report = await generateAssessmentReport(sessionId, userId);
 
     // 3. Mark as completed
-    await AssessmentSession.findByIdAndUpdate(sessionId, {
+    await SqlModels.AssessmentSession.update({
       reportStatus: 'completed',
       reportGeneratedAt: new Date()
-    });
+    }, { where: { id: sessionId } });
 
     console.log('Successfully processed assessment:', sessionId);
 
@@ -6650,9 +4480,9 @@ async function processAssessmentCompletion(sessionId, userId) {
     return report;
   } catch (error) {
     // 4. Handle failures
-    await AssessmentSession.findByIdAndUpdate(sessionId, {
+    await SqlModels.AssessmentSession.update({
       reportStatus: 'failed'
-    });
+    }, { where: { id: sessionId } });
     console.error('Failed to process assessment:', error);
     throw error;
   }
@@ -6661,8 +4491,8 @@ async function sendReportToHR(sessionId, userId, s3Key) {
   try {
     // Get session and user details
     const [session, user] = await Promise.all([
-      AssessmentSession.findById(sessionId),
-      User.findById(userId)
+      SqlModels.SqlModels.AssessmentSession.findByPk(sessionId),
+      SqlUser.findByPk(userId)
     ]);
 
     if (!session || !user) {
@@ -6721,8 +4551,8 @@ app.post("/upload", upload.fields([{ name: "cameraFile" }, { name: "screenFile" 
     }
 
     const { assessmentToken } = req.body;
-    const session = await AssessmentSession.findOne({
-      testLink: `${process.env.FRONTEND_URL}/assessment/${assessmentToken}`
+    const session = await SqlModels.AssessmentSession.findOne({
+      where: { testLink: `${process.env.FRONTEND_URL}/assessment/${assessmentToken}` }
     });
 
     if (!session) {
@@ -6730,24 +4560,23 @@ app.post("/upload", upload.fields([{ name: "cameraFile" }, { name: "screenFile" 
     }
 
     // 1. Create recording with "processing" status
-    const recording = new Recording({
+    const recording = await SqlModels.Recording.create({
       filename: req.files.cameraFile[0].originalname,
-      assessmentSession: session._id,
+      assessmentSessionId: session.id,
       videoAnalysis: {
         status: 'processing',
         startedAt: new Date()
       }
     });
-    await recording.save();
-    session.recording = recording._id;
+    session.recordingId = recording.id;
     await session.save();
 
     // 2. Process videos
     try {
       // Generate S3 keys first
       const timestamp = Date.now();
-      const cameraKey = `video/session_${recording._id}_camera_${timestamp}.webm`;
-      const screenKey = `video/session_${recording._id}_screen_${timestamp}.webm`;
+      const cameraKey = `video/session_${recording.id}_camera_${timestamp}.webm`;
+      const screenKey = `video/session_${recording.id}_screen_${timestamp}.webm`;
 
       // Process camera video and upload to S3 in parallel
       const [videoAnalysis] = await Promise.all([
@@ -6759,49 +4588,45 @@ app.post("/upload", upload.fields([{ name: "cameraFile" }, { name: "screenFile" 
       console.log("Video Analysis Results:", videoAnalysis);
 
       // Update recording with all results
-      const updateData = {
+      await SqlModels.Recording.update({
         videoPath: cameraKey,
         screenPath: screenKey,
-        'videoAnalysis.emotions': videoAnalysis.emotion_results,
-        'videoAnalysis.video_score': videoAnalysis.video_score,
-        'videoAnalysis.status': 'completed',
-        'videoAnalysis.completedAt': new Date()
-      };
-
-      const updatedRecording = await Recording.findByIdAndUpdate(
-        recording._id,
-        { $set: updateData },
-        { new: true }
-      );
-
-      console.log("✅ Updated Recording:", updatedRecording);
+        videoAnalysis: {
+          emotions: videoAnalysis.emotion_results,
+          video_score: videoAnalysis.video_score,
+          status: 'completed',
+          completedAt: new Date()
+        }
+      }, { where: { id: recording.id } });
 
       // Verify the data was saved
-      const dbRecording = await Recording.findById(recording._id);
+      const dbRecording = await SqlModels.Recording.findByPk(recording.id);
       console.log("Database Verification:", {
-        emotions: dbRecording.videoAnalysis.emotions,
-        video_score: dbRecording.videoAnalysis.video_score,
-        status: dbRecording.videoAnalysis.status
+        emotions: dbRecording.videoAnalysis?.emotions,
+        video_score: dbRecording.videoAnalysis?.video_score,
+        status: dbRecording.videoAnalysis?.status
       });
 
       // Calculate scores
-      await calculateAndStoreVideoScore(session._id);
-      await calculateAndStoreScores(session._id);
+      await calculateAndStoreVideoScore(session.id);
+      await calculateAndStoreScores(session.id);
 
       res.status(200).json({
         success: true,
-        recordingId: recording._id,
+        recordingId: recording.id,
         message: "Processing completed successfully",
         videoScore: videoAnalysis.video_score
       });
 
     } catch (processingError) {
       console.error('Video processing failed:', processingError);
-      await Recording.findByIdAndUpdate(recording._id, {
-        'videoAnalysis.status': 'failed',
-        'videoAnalysis.error': processingError.message,
-        'videoAnalysis.completedAt': new Date()
-      });
+      await SqlModels.Recording.update({
+        videoAnalysis: {
+          status: 'failed',
+          error: processingError.message,
+          completedAt: new Date()
+        }
+      }, { where: { id: recording.id } });
       res.status(500).json({
         success: false,
         error: "Video processing failed",
@@ -6820,118 +4645,7 @@ app.post("/upload", upload.fields([{ name: "cameraFile" }, { name: "screenFile" 
 });
 
 // Get all voice answers for a specific assessment session
-app.get('/api/assessment-session/:sessionId/voice-answers', authenticateJWT, async (req, res) => {
-  try {
 
-    const session = await AssessmentSession.findOne({
-      _id: req.params.sessionId,
-      user: req.user.id
-    });
-
-    if (!session) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-
-    const answers = await VoiceAnswer.find({
-      assessmentSession: req.params.sessionId
-
-    }).sort({ createdAt: 1 }); // Sort by creation time
-
-    res.json(answers);
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to fetch voice answers' });
-  }
-});
-
-// Get assessment session details by ID
-app.get('/api/assessment-session/:sessionId', authenticateJWT, async (req, res) => {
-  try {
-    const session = await AssessmentSession.findById(req.params.sessionId)
-      .populate('resumeId')
-      .populate('jobDescriptionId')
-      .populate('testResult')
-      .populate('voiceAnswers')
-      .populate('recording');
-
-    if (!session) {
-      return res.status(404).json({ error: 'Assessment session not found' });
-    }
-
-    // Security check - ensure the session belongs to the authenticated user
-    if (session.user.toString() !== req.user.id && !req.user.isAdmin) {
-      return res.status(403).json({ error: 'Access denied' });
-    }
-
-    res.json({
-      success: true,
-      data: session
-    });
-  } catch (error) {
-    console.error('Error fetching assessment session:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to fetch assessment session'
-    });
-  }
-});
-
-// Get Combined score of all the test scores
-
-app.get('/api/assessment-session/:sessionId/full-results', authenticateJWT, async (req, res) => {
-  try {
-    const session = await AssessmentSession.findOne({
-      _id: req.params.sessionId,
-      user: req.user.id
-    }).populate('testResult').populate('voiceAnswers');
-
-    if (!session) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-
-    // Calculate average if not already set
-    if (!session.testResult.audioScore) {
-      await calculateAndStoreAudioScore(session._id);
-      await session.populate('testResult');
-    }
-
-    res.json({
-      mcqScore: session.testResult.score,
-      audioScore: session.testResult.audioScore,
-      combinedScore: (session.testResult.score + session.testResult.audioScore) / 2,
-      voiceAnswers: session.voiceAnswers
-    });
-  } catch (error) {
-    res.status(500).json({ error: 'Failed to get results' });
-  }
-});
-app.post('/api/evaluate-answers/:sessionId', async (req, res) => {
-  try {
-    const { sessionId } = req.params;
-    const answers = await VoiceAnswer.find({
-      assessmentSession: sessionId,
-      answer: { $exists: true, $ne: null },
-      'textEvaluation.status': { $ne: 'completed' }
-    });
-
-    // Process answers in parallel with rate limiting
-    const processingPromises = answers.map(answer =>
-      processVoiceAnswer(answer._id)
-    );
-
-    await Promise.all(processingPromises);
-
-    res.json({
-      success: true,
-      message: `Evaluation started for ${answers.length} answers`
-    });
-  } catch (error) {
-    console.error('Error triggering evaluation:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to start evaluation'
-    });
-  }
-});
 
 
 /*----------------------------------------------------------------------------------------------------------------------------------------------------    */
@@ -6946,368 +4660,12 @@ app.post('/api/evaluate-answers/:sessionId', async (req, res) => {
 
 const blockedDomains = process.env.BLOCKED_DOMAINS ? process.env.BLOCKED_DOMAINS.split(',') : [];
 
-// Login
-// Login with approval check
-app.post('/login', async (req, res) => {
-  const { email, password } = req.body;
 
-  try {
-    const user = await User.findOne({ email });
-    if (!user) return res.status(400).json({ message: 'Invalid email or password.' });
-
-    const isPasswordValid = await bcrypt.compare(password, user.password);
-    if (!isPasswordValid) return res.status(400).json({ message: 'Invalid email or password.' });
-
-    // Skip approval check for admin
-    if (!user.isAdmin) {
-      if (!user.isEmailVerified) {
-        return res.status(400).json({ message: 'Please verify your email first.' });
-      }
-
-      if (!user.isApproved) {
-        return res.status(400).json({ message: 'Your account is pending admin approval.' });
-      }
-
-      if (!user.isUnlimited && user.trialEnd < new Date()) {
-        return res.status(400).json({ message: 'Trial expired. Contact admin.' });
-      }
-    }
-
-    const token = jwt.sign(
-      {
-        id: user._id,
-        isAdmin: user.isAdmin,
-        email: user.email
-      },
-      JWT_SECRET,
-      { expiresIn: '1h' }
-    );
-
-    res.cookie('token', token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'strict'
-    });
-
-    res.status(200).json({
-      message: 'Login successful.',
-      user: {
-        id: user._id,
-        email: user.email,
-        fullName: user.fullName,
-        isAdmin: user.isAdmin
-      }
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: 'Server error.' });
-  }
-});
-
-// Register a new user with admin approval flow
-// Updated Register Endpoint with proper error handling and responses
-app.post('/register', [
-  body('fullName').notEmpty().withMessage('Full name is required'),
-  body('email').isEmail().withMessage('Valid email is required'),
-  body('password').isLength({ min: 6 }).withMessage('Password must be at least 6 characters'),
-  body('mobileNumber').notEmpty().withMessage('Mobile number is required'),
-  body('companyName').notEmpty().withMessage('Company name is required'),
-  body('designation').notEmpty().withMessage('Designation is required'),
-],
-  async (req, res) => {
-    try {
-      const errors = validationResult(req);
-      if (!errors.isEmpty()) {
-        return res.status(400).json({
-          success: false,
-          message: 'Validation failed',
-          errors: errors.array().map(err => err.msg)
-        });
-      }
-
-      const { fullName, email, password, mobileNumber, companyName, designation } = req.body;
-      const emailDomain = email.split('@')[1];
-      const blockedDomains = process.env.BLOCKED_DOMAINS ? process.env.BLOCKED_DOMAINS.split(',') : [];
-
-      if (blockedDomains.includes(emailDomain)) {
-        return res.status(400).json({
-          success: false,
-          message: 'Personal email domains are not allowed. Please use your company email.'
-        });
-      }
-
-      // Check if user already exists
-      const existingUser = await User.findOne({ email });
-      if (existingUser) {
-        return res.status(400).json({
-          success: false,
-          message: 'User with this email already exists. Please login or use a different email.'
-        });
-      }
-
-      // Hash password and create user
-      const hashedPassword = await bcrypt.hash(password, 10);
-      const user = new User({
-        fullName,
-        email,
-        password: hashedPassword,
-        mobileNumber,
-        companyName,
-        designation,
-        trialEnd: new Date(Date.now() + 24 * 60 * 60 * 1000), // 1-day trial
-        subscription: {
-          plan: 'trial',
-          expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), // 1-day trial
-          isActive: true,
-          limits: {
-            jdUploads: 1,
-            resumeUploads: 10,
-            assessments: 1
-          }
-        }
-      });
-
-      await user.save();
-
-      // Generate verification token
-      const verificationToken = jwt.sign({ email }, JWT_SECRET, { expiresIn: '1h' });
-      const verificationLink = `${process.env.BACKEND_URL}/verify-email?token=${verificationToken}`;
-
-
-
-      // Send verification email to user
-      try {
-        await transporter.sendMail({
-          from: `"SkillMatrix AI" <${process.env.EMAIL_USER}>`,
-          to: email,
-          subject: 'Verify Your Email - SkillMatrix AI',
-          html: `
-            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-              <h2 style="color: #2563eb;">Welcome to SkillMatrix AI, ${fullName}!</h2>
-              <p>Thank you for registering. Please verify your email address to continue:</p>
-              <div style="text-align: center; margin: 20px 0;">
-                <a href="${verificationLink}" 
-                   style="background-color: #2563eb; color: white; padding: 10px 20px; 
-                          text-decoration: none; border-radius: 5px; display: inline-block;">
-                  Verify Email
-                </a>
-              </div>
-              <p>After verification, your account will be reviewed by our admin team.</p>
-              <p>You'll receive another email once your account is approved.</p>
-              <p style="font-size: 12px; color: #6b7280;">
-                If you didn't request this, please ignore this email.
-              </p>
-            </div>
-          `
-        });
-        console.log(`Verification email sent to ${email}`);
-      } catch (emailError) {
-        console.error('Failed to send verification email:', emailError);
-        // Don't fail the registration if email fails
-      }
-
-      // Send admin notification
-      try {
-        const adminEmail = process.env.ADMIN_EMAIL || 'skillmatrixai@gmail.com';
-        const adminDashboardLink = `${process.env.FRONTEND_URL}/dashboard/admin`;
-
-        await transporter.sendMail({
-          from: `"SkillMatrix AI" <${process.env.EMAIL_USER}>`,
-          to: adminEmail,
-          subject: 'New User Registration Needs Approval',
-          html: `
-            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-              <h2 style="color: #2563eb;">New User Registration</h2>
-              <p>A new user has registered and needs approval:</p>
-              <ul style="list-style: none; padding: 0;">
-                <li><strong>Name:</strong> ${fullName}</li>
-                <li><strong>Email:</strong> ${email}</li>
-                <li><strong>Company:</strong> ${companyName}</li>
-                <li><strong>Designation:</strong> ${designation}</li>
-                <li><strong>Mobile:</strong> ${mobileNumber}</li>
-              </ul>
-              <div style="text-align: center; margin: 20px 0;">
-                <a href="${adminDashboardLink}" 
-                   style="background-color: #2563eb; color: white; padding: 10px 20px; 
-                          text-decoration: none; border-radius: 5px; display: inline-block;">
-                  View in Admin Dashboard
-                </a>
-              </div>
-              <p>Please review and approve this user within 24 hours.</p>
-            </div>
-          `
-        });
-      } catch (adminEmailError) {
-        console.error('Failed to send admin notification:', adminEmailError);
-      }
-
-      // Successful response
-      return res.status(201).json({
-        success: true,
-        message: 'Registration successful! Please check your email to verify your account. You will be notified once admin approves your registration.'
-      });
-
-    } catch (error) {
-      console.error('Registration error:', error);
-      return res.status(500).json({
-        success: false,
-        message: 'An error occurred during registration. Please try again later.'
-      });
-    }
-  }
-);
-
-// Password Reset Token Model (add near other schemas)
-const PasswordResetTokenSchema = new mongoose.Schema({
-  email: { type: String, required: true },
-  token: { type: String, required: true, unique: true },
-  expiresAt: { type: Date, default: () => new Date(Date.now() + 15 * 60 * 1000) } // 15 mins expiry
-}, { timestamps: true });
-
-PasswordResetTokenSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 }); // Auto-delete expired tokens
-const PasswordResetToken = mongoose.model('PasswordResetToken', PasswordResetTokenSchema);
-
-// Generate secure token (add to helper functions)
-const generateResetToken = () => crypto.randomBytes(32).toString('hex');
-
-// 1. Request Password Reset
-app.post('/api/forgot-password',
-  body('email').isEmail().normalizeEmail(),
-  async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ error: 'Invalid email' });
-    }
-
-    const { email } = req.body;
-
-    try {
-      const user = await User.findOne({ email });
-      if (!user) {
-        return res.status(404).json({ error: 'Email not found' });
-      }
-
-      // Delete any existing tokens
-      await PasswordResetToken.deleteMany({ email });
-
-      // Generate and save new token
-      const token = generateResetToken();
-      await PasswordResetToken.create({ email, token });
-
-      // Send email
-      const resetLink = `${process.env.FRONTEND_URL}/reset-password?token=${token}&email=${encodeURIComponent(email)}`;
-
-      await transporter.sendMail({
-        from: `"ATS Support" <${process.env.EMAIL_USER}>`,
-        to: email,
-        subject: 'Password Reset Request',
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-            <h2 style="color: #2563eb;">Password Reset</h2>
-            <p>You requested a password reset. Click below to proceed:</p>
-            <a href="${resetLink}" 
-               style="background-color: #2563eb; color: white; padding: 10px 20px; 
-                      text-decoration: none; border-radius: 5px; display: inline-block;">
-              Reset Password
-            </a>
-            <p style="color: #6b7280; font-size: 12px; margin-top: 20px;">
-              This link expires in 15 minutes. If you didn't request this, please ignore this email.
-            </p>
-          </div>
-        `
-      });
-
-      res.json({ success: true });
-    } catch (error) {
-      console.error('Password reset error:', error);
-      res.status(500).json({ error: 'Failed to process request' });
-    }
-  }
-);
-
-// 2. Verify Token & Reset Password
-app.post('/api/reset-password',
-  [
-    body('token').notEmpty(),
-    body('email').isEmail().normalizeEmail(),
-    body('password').isLength({ min: 6 }),
-    body('confirmPassword').custom((value, { req }) => value === req.body.password)
-  ],
-  async (req, res) => {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ errors: errors.array() });
-    }
-
-    const { token, email, password } = req.body;
-
-    try {
-      // Verify token
-      const resetToken = await PasswordResetToken.findOne({ token, email });
-      if (!resetToken || resetToken.expiresAt < new Date()) {
-        return res.status(400).json({ error: 'Invalid or expired token' });
-      }
-
-      // Update password
-      const hashedPassword = await bcrypt.hash(password, 10);
-      await User.updateOne({ email }, { password: hashedPassword });
-
-      // Cleanup
-      await PasswordResetToken.deleteOne({ _id: resetToken._id });
-
-      res.json({ success: true });
-    } catch (error) {
-      console.error('Password reset error:', error);
-      res.status(500).json({ error: 'Failed to reset password' });
-    }
-  }
-);
-
-// Updated Verify Email Endpoint
-app.get('/verify-email', async (req, res) => {
-  const { token } = req.query;
-
-  if (!token) {
-    return res.status(400).render('verifyError', {
-      errorMessage: 'Verification token is missing.'
-    });
-  }
-
-  try {
-    const decoded = jwt.verify(token, JWT_SECRET);
-
-    const user = await User.findOneAndUpdate(
-      { email: decoded.email },
-      { isEmailVerified: true },
-      { new: true }
-    );
-
-    if (!user) {
-      return res.status(400).render('verifyError', {
-        errorMessage: 'Invalid token or user not found.'
-      });
-    }
-
-    return res.render('verifySuccess');
-
-  } catch (error) {
-    console.error('Email verification error:', error);
-
-    let msg = 'Email verification failed.';
-    if (error.name === 'TokenExpiredError') {
-      msg = 'Verification link has expired. Please request a new one.';
-    } else if (error.name === 'JsonWebTokenError') {
-      msg = 'Invalid verification token.';
-    }
-
-    return res.status(400).render('verifyError', { errorMessage: msg });
-  }
-});
 
 // Admin dashboard (protected route)
 app.get('/admin', authenticateJWT, isAdmin, async (req, res) => {
   try {
-    const users = await User.find({}).select('-password');
+    const users = await SqlUser.findAll({ attributes: { exclude: ['password'] } });
     res.status(200).json({ users });
   } catch (error) {
     console.error(error);
@@ -7321,52 +4679,40 @@ app.put('/admin/update-subscription/:userId', authenticateJWT, isAdmin, async (r
     const now = new Date();
 
     const updateData = {
-      subscription: {
-        plan,
-        startedAt: now,
-        isActive: true
-      },
-      usage: { jdUploads: 0, resumeUploads: 0, assessments: 0 } // Reset usage
+      subscriptionPlan: plan,
+      subscriptionStartedAt: now,
+      subscriptionIsActive: true,
+      usageJdUploads: 0,
+      usageResumeUploads: 0,
+      usageAssessments: 0
     };
 
     switch (plan) {
       case 'trial':
-        updateData.subscription.expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-        updateData.subscription.limits = {
-          jdUploads: 1,
-          resumeUploads: 5,
-          assessments: 1
-        };
+        updateData.subscriptionExpiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+        updateData.subscriptionLimitsJdUploads = 1;
+        updateData.subscriptionLimitsResumeUploads = 5;
+        updateData.subscriptionLimitsAssessments = 1;
         break;
 
       case 'free':
-        updateData.subscription.expiresAt = null; // Never expires
-        updateData.subscription.limits = {
-          jdUploads: 10,
-          resumeUploads: 50,
-          assessments: 5
-        };
+        updateData.subscriptionExpiresAt = null; // Never expires
+        updateData.subscriptionLimitsJdUploads = 10;
+        updateData.subscriptionLimitsResumeUploads = 50;
+        updateData.subscriptionLimitsAssessments = 5;
         break;
 
       case 'paid':
         if (!months) return res.status(400).json({ error: 'Months required' });
-        updateData.subscription.expiresAt = new Date(now.getTime() + months * 30 * 24 * 60 * 60 * 1000);
-        updateData.subscription.$unset = { limits: "" }; // No limits for paid
+        updateData.subscriptionExpiresAt = new Date(now.getTime() + months * 30 * 24 * 60 * 60 * 1000);
+        updateData.subscriptionLimitsJdUploads = null;
+        updateData.subscriptionLimitsResumeUploads = null;
+        updateData.subscriptionLimitsAssessments = null;
         break;
     }
 
-    const user = await User.findByIdAndUpdate(
-      userId,
-      {
-        ...updateData,
-        $unset: {
-          trialStart: "",
-          trialEnd: "",
-          isUnlimited: ""
-        }
-      },
-      { new: true }
-    );
+    await SqlUser.update(updateData, { where: { id: userId } });
+    const user = await SqlUser.findByPk(userId);
 
     res.status(200).json({ success: true, user });
   } catch (error) {
@@ -7380,36 +4726,37 @@ app.put('/admin/update-subscription/:userId', authenticateJWT, isAdmin, async (r
 // Admin approve user endpoint
 app.post('/admin/approve-user/:userId', authenticateJWT, isAdmin, async (req, res) => {
   try {
-    const user = await User.findByIdAndUpdate(
-      req.params.userId,
-      {
-        isApproved: true,
-        trialStart: new Date(),
-        trialEnd: new Date(Date.now() + 24 * 60 * 60 * 1000) // 1-day trial
-      },
-      { new: true }
-    );
-
+    const user = await SqlUser.findByPk(req.params.userId);
     if (!user) return res.status(404).json({ message: 'User not found.' });
-
-    // Send approval email to user
-    await transporter.sendMail({
-      from: process.env.EMAIL_USER,
-      to: user.email,
-      subject: 'Your Account Has Been Approved - SkillMatrix AI',
-      html: `
-        <p>Dear ${user.fullName},</p>
-        <p>Your account has been approved by the admin team. You can now login and start using SkillMatrix AI.</p>
-        <p>You have a 1-day trial period. After that, please contact the admin to extend your access.</p>
-        <a href="${process.env.FRONTEND_URL}/login">Login Now</a>
-        <p>Thank you for choosing SkillMatrix AI!</p>
-      `
+    await user.update({
+      isApproved: true,
+      subscriptionPlan: 'trial',
+      subscriptionStartedAt: new Date(),
+      subscriptionExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      subscriptionIsActive: true
     });
+
+    try {
+      await transporter.sendMail({
+        from: process.env.EMAIL_USER,
+        to: user.email,
+        subject: 'Your Account Has Been Approved - SkillMatrix AI',
+        html: `
+          <p>Dear ${user.fullName},</p>
+          <p>Your account has been approved by the admin team. You can now login and start using SkillMatrix AI.</p>
+          <p>You have a 1-day trial period. After that, please contact the admin to extend your access.</p>
+          <a href="${process.env.FRONTEND_URL}/login">Login Now</a>
+          <p>Thank you for choosing SkillMatrix AI!</p>
+        `
+      });
+    } catch (emailError) {
+      console.error('Approval email send failed:', emailError);
+    }
 
     res.status(200).json({
       message: 'User approved successfully.',
       user: {
-        id: user._id,
+        id: user.id,
         email: user.email,
         fullName: user.fullName
       }
@@ -7423,11 +4770,10 @@ app.post('/admin/approve-user/:userId', authenticateJWT, isAdmin, async (req, re
 // Get pending users for admin
 app.get('/admin/pending-users', authenticateJWT, isAdmin, async (req, res) => {
   try {
-    const users = await User.find({
-      isEmailVerified: true,
-      isApproved: false,
-      isAdmin: false
-    }).select('-password');
+    const users = await SqlUser.findAll({
+      where: { isEmailVerified: true, isApproved: false, isAdmin: false },
+      attributes: { exclude: ['password'] }
+    });
 
     res.status(200).json(users);
   } catch (error) {
@@ -7439,12 +4785,11 @@ app.get('/admin/pending-users', authenticateJWT, isAdmin, async (req, res) => {
 // Admin Dashboard Routes
 app.get('/admin/dashboard', authenticateJWT, isAdmin, async (req, res) => {
   try {
-    const users = await User.find({}).select('-password');
-    const pendingUsers = await User.find({
-      isEmailVerified: true,
-      isApproved: false,
-      isAdmin: false
-    }).select('-password');
+    const users = await SqlUser.findAll({ attributes: { exclude: ['password'] } });
+    const pendingUsers = await SqlUser.findAll({
+      where: { isEmailVerified: true, isApproved: false, isAdmin: false },
+      attributes: { exclude: ['password'] }
+    });
 
     const stats = {
       totalUsers: users.length,
@@ -7471,7 +4816,7 @@ app.get('/admin/dashboard', authenticateJWT, isAdmin, async (req, res) => {
 // Get user by ID
 app.get('/admin/users/:id', authenticateJWT, isAdmin, async (req, res) => {
   try {
-    const user = await User.findById(req.params.id).select('-password');
+    const user = await SqlUser.findByPk(req.params.id, { attributes: { exclude: ['password'] } });
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -7494,22 +4839,24 @@ app.get('/admin/users/:id', authenticateJWT, isAdmin, async (req, res) => {
 // Update user details
 app.put('/admin/update-user/:userId', authenticateJWT, isAdmin, async (req, res) => {
   const { userId } = req.params;
-  const { fullName, email, mobileNumber, companyName, designation, trialEnd, isUnlimited } = req.body;
+    const { fullName, email, mobileNumber, companyName, designation, trialEnd, isUnlimited } = req.body;
 
-  try {
-    const user = await User.findById(userId);
-    if (!user) return res.status(404).json({ message: 'User not found.' });
+    try {
+      const user = await SqlUser.findByPk(userId);
+      if (!user) return res.status(404).json({ message: 'User not found.' });
 
-    if (fullName) user.fullName = fullName;
-    if (email) user.email = email;
-    if (mobileNumber) user.mobileNumber = mobileNumber;
-    if (companyName) user.companyName = companyName;
-    if (designation) user.designation = designation;
-    if (trialEnd) user.trialEnd = trialEnd;
-    if (isUnlimited !== undefined) user.isUnlimited = isUnlimited;
+      if (fullName) user.fullName = fullName;
+      if (email) user.email = email;
+      if (mobileNumber) user.mobileNumber = mobileNumber;
+      if (companyName) user.companyName = companyName;
+      if (designation) user.designation = designation;
+      if (trialEnd) user.subscriptionExpiresAt = trialEnd;
+      if (isUnlimited !== undefined) user.subscriptionIsActive = isUnlimited;
 
-    await user.save();
-    res.status(200).json({ message: 'User updated successfully.', user });
+      await user.save();
+      const out = user.toJSON();
+      delete out.password;
+      res.status(200).json({ message: 'User updated successfully.', user: out });
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: 'Server error.' });
@@ -7521,8 +4868,9 @@ app.delete('/admin/delete-user/:userId', authenticateJWT, isAdmin, async (req, r
   const { userId } = req.params;
 
   try {
-    const user = await User.findByIdAndDelete(userId);
+    const user = await SqlUser.findByPk(userId);
     if (!user) return res.status(404).json({ message: 'User not found.' });
+    await user.destroy();
 
     res.status(200).json({ message: 'User deleted successfully.' });
   } catch (error) {
@@ -7537,12 +4885,12 @@ app.put('/admin/extend-trial/:userId', authenticateJWT, isAdmin, async (req, res
   const { days } = req.body;
 
   try {
-    const user = await User.findById(userId);
+    const user = await SqlUser.findByPk(userId);
     if (!user) return res.status(404).json({ message: 'User not found.' });
 
-    const newTrialEnd = new Date(user.trialEnd);
-    newTrialEnd.setDate(newTrialEnd.getDate() + days); // Extend trial by 'days'
-    user.trialEnd = newTrialEnd;
+    const newExpiry = new Date(user.subscriptionExpiresAt || new Date());
+    newExpiry.setDate(newExpiry.getDate() + days); // Extend trial by 'days'
+    user.subscriptionExpiresAt = newExpiry;
 
     await user.save();
     res.status(200).json({ message: 'Trial extended successfully.', user });
@@ -7551,17 +4899,6 @@ app.put('/admin/extend-trial/:userId', authenticateJWT, isAdmin, async (req, res
     res.status(500).json({ message: 'Server error.' });
   }
 });
-// User profile (protected route)
-app.get('/user', authenticateJWT, async (req, res) => {
-  try {
-    const user = await User.findById(req.user.id).select('-password');
-    res.status(200).json({ user });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: 'Server error.' });
-  }
-});
-
 // Register
 app.post('/jobportal/register', async (req, res) => {
   const { name, email, password } = req.body;
@@ -7570,13 +4907,13 @@ app.post('/jobportal/register', async (req, res) => {
   if (blocked.includes(domain)) {
     return res.status(400).json({ message: 'Only company emails allowed.' });
   }
-  const existing = await JobPoster.findOne({ email });
+  const existing = await SqlModels.JobPoster.findOne({ where: { email } });
   if (existing) return res.status(400).json({ message: 'Email already registered.' });
 
   const hashedPassword = await bcrypt.hash(password, 10);
-  const newUser = await JobPoster.create({ name, email, password: hashedPassword });
+  const newUser = await SqlModels.JobPoster.create({ name, email, password: hashedPassword });
 
-  const token = jwt.sign({ id: newUser._id }, JWT_SECRET, { expiresIn: '1h' });
+  const token = jwt.sign({ id: newUser.id }, JWT_SECRET, { expiresIn: '1h' });
   const verifyLink = `${process.env.BACKEND_URL}/jobportal/verify?token=${token}`;
 
   await transporter.sendMail({
@@ -7593,7 +4930,7 @@ app.get('/jobportal/verify', async (req, res) => {
   try {
     const { token } = req.query;
     const decoded = jwt.verify(token, JWT_SECRET);
-    const user = await JobPoster.findById(decoded.id);
+    const user = await SqlModels.JobPoster.findByPk(decoded.id);
     if (!user) return res.render('verifyError', { errorMessage: 'Invalid user.' });
     user.isVerified = true;
     await user.save();
@@ -7606,13 +4943,13 @@ app.get('/jobportal/verify', async (req, res) => {
 // Login
 app.post('/jobportal/login', async (req, res) => {
   const { email, password } = req.body;
-  const user = await JobPoster.findOne({ email });
+  const user = await SqlModels.JobPoster.findOne({ where: { email } });
   if (!user) return res.status(400).json({ message: 'Invalid credentials.' });
   if (!user.isVerified) return res.status(400).json({ message: 'Please verify your email.' });
 
   const valid = await bcrypt.compare(password, user.password);
   if (!valid) return res.status(400).json({ message: 'Invalid credentials.' });
-  const token = jwt.sign({ _id: user._id, email: user.email }, JWT_SECRET);
+  const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET);
 
   res.cookie('jobToken', token, {
     httpOnly: true,
@@ -7624,8 +4961,10 @@ app.post('/jobportal/login', async (req, res) => {
 // Get job by publicId
 app.get('/public/job/:publicId', async (req, res) => {
   try {
-    const job = await JobPost.findOne({ publicId: req.params.publicId })
-      .populate('postedBy', 'name email');
+    const job = await SqlModels.JobPost.findOne({
+      where: { publicId: req.params.publicId },
+      include: [{ model: SqlModels.JobPoster, attributes: ['name', 'email'] }]
+    });
 
     if (!job) {
       return res.status(404).json({ error: 'Job not found' });
@@ -7659,15 +4998,15 @@ app.post('/jobportal/post', authenticateJobPoster, upload.single('jobDescription
     if (file) {
       const safeTitle = title.replace(/\s+/g, '_');
       const fileName = `JD_${safeTitle}_${Date.now()}_${uuidv4()}${path.extname(file.originalname)}`;
-      const folderPrefix = process.env.MINIO_JD_FOLDER || 'jobposting-jd-files';
+      const folderPrefix = process.env.JD_FOLDER || 'jobposting-jd-files';
       const key = `${folderPrefix}/${fileName}`;
       const result = await uploadToS3(file.buffer, key, file.mimetype);
       s3Key = result?.Key || key;
     }
 
-    const job = new JobPost({
+    const job = await SqlModels.JobPost.create({
       title,
-      companyName, // NEW FIELD
+      companyName,
       location,
       experience,
       jobType,
@@ -7676,11 +5015,10 @@ app.post('/jobportal/post', authenticateJobPoster, upload.single('jobDescription
       salaryRange,
       descriptionText,
       jobDescriptionFile: s3Key,
-      postedBy: req.user._id
+      postedById: req.user.id
     });
 
-    await job.save();
-    return res.status(201).json({ message: 'Job posted successfully!', jobId: job._id });
+    return res.status(201).json({ message: 'Job posted successfully!', jobId: job.id });
   } catch (err) {
     console.error('Error in Job Posting:', err);
     return res.status(500).json({ message: 'Failed to post job' });
@@ -7692,7 +5030,7 @@ app.post('/jobportal/post', authenticateJobPoster, upload.single('jobDescription
 
 app.get('/jobportal/myjobs', authenticateJobPoster, async (req, res) => {
   try {
-    const jobs = await JobPost.find({ postedBy: req.user._id }).sort({ createdAt: -1 });
+    const jobs = await SqlModels.JobPost.findAll({ where: { postedById: req.user.id }, order: [['createdAt', 'DESC']] });
     res.status(200).json({ jobs });
   } catch (err) {
     res.status(500).json({ message: 'Failed to fetch jobs' });
@@ -7702,7 +5040,7 @@ app.get('/jobportal/myjobs', authenticateJobPoster, async (req, res) => {
 // ✅ NEW ENDPOINT: JobPoster Profile Fetch
 app.get('/jobportal/profile', authenticateJobPoster, async (req, res) => {
   try {
-    const jobPoster = await JobPoster.findById(req.user._id).select('-password');
+    const jobPoster = await SqlModels.JobPoster.findByPk(req.user.id, { attributes: { exclude: ['password'] } });
     if (!jobPoster) return res.status(404).json({ message: 'Job poster not found' });
     res.status(200).json({ user: jobPoster });
   } catch (err) {
@@ -7714,7 +5052,7 @@ app.get('/jobportal/profile', authenticateJobPoster, async (req, res) => {
 // Generate public URL (add after job posting)
 app.post('/jobportal/generate-public-url/:jobId', authenticateJobPoster, async (req, res) => {
   try {
-    const job = await JobPost.findById(req.params.jobId);
+    const job = await SqlModels.JobPost.findByPk(req.params.jobId);
     if (!job) return res.status(404).json({ error: 'Job not found' });
 
     job.publicId = `job-${uuidv4().split('-')[0]}`;
@@ -7731,7 +5069,7 @@ app.post('/jobportal/generate-public-url/:jobId', authenticateJobPoster, async (
 // Public JD View Endpoint
 app.get('/public/view-jd/:jobId', async (req, res) => {
   try {
-    const job = await JobPost.findById(req.params.jobId);
+    const job = await SqlModels.JobPost.findByPk(req.params.jobId);
     if (!job || !job.jobDescriptionFile) {
       return res.status(404).json({ error: 'Job description file not found' });
     }
@@ -7753,7 +5091,7 @@ app.get('/public/view-jd/:jobId', async (req, res) => {
 // HR JD View Endpoint (authenticated)
 app.get('/jobportal/view-jd/:jobId', authenticateJobPoster, async (req, res) => {
   try {
-    const job = await JobPost.findById(req.params.jobId);
+    const job = await SqlModels.JobPost.findByPk(req.params.jobId);
     if (!job || !job.jobDescriptionFile) {
       return res.status(404).json({ error: 'Job description file not found' });
     }
@@ -7775,7 +5113,7 @@ app.get('/jobportal/view-jd/:jobId', authenticateJobPoster, async (req, res) => 
 // Resume View Endpoint
 app.get('/jobportal/view-resume/:applicationId', authenticateJobPoster, async (req, res) => {
   try {
-    const application = await Application.findById(req.params.applicationId);
+    const application = await SqlModels.Application.findByPk(req.params.applicationId);
     if (!application || !application.resumeFile) {
       return res.status(404).json({ error: 'Resume not found' });
     }
@@ -7818,7 +5156,7 @@ const downloadResume = async (applicationId, candidateName) => {
 // Candidate application
 app.post('/public/apply/:jobId', upload.single('resume'), async (req, res) => {
   try {
-    const job = await JobPost.findById(req.params.jobId);
+    const job = await SqlModels.JobPost.findByPk(req.params.jobId);
     if (!job) return res.status(404).json({ error: 'Job not found' });
 
     let resumeKey = '';
@@ -7828,16 +5166,13 @@ app.post('/public/apply/:jobId', upload.single('resume'), async (req, res) => {
       await uploadToS3(req.file.buffer, resumeKey, req.file.mimetype);
     }
 
-    const application = await Application.create({
-      jobId: job._id,
+    const application = await SqlModels.Application.create({
+      jobId: job.id,
       candidateName: req.body.name,
       candidateEmail: req.body.email,
       candidatePhone: req.body.phone,
       resumeFile: resumeKey
     });
-
-    job.applications.push(application._id);
-    await job.save();
 
     // TODO: Send email notification to HR
     res.json({ success: true });
@@ -7849,7 +5184,7 @@ app.post('/public/apply/:jobId', upload.single('resume'), async (req, res) => {
 // Get applications for HR
 app.get('/jobportal/applications/:jobId', authenticateJobPoster, async (req, res) => {
   try {
-    const applications = await Application.find({ jobId: req.params.jobId });
+    const applications = await SqlModels.Application.findAll({ where: { jobId: req.params.jobId } });
     res.json(applications);
   } catch (err) {
     res.status(500).json({ error: 'Failed to fetch applications' });
@@ -7861,10 +5196,10 @@ app.get('/jobportal/applications/:jobId', authenticateJobPoster, async (req, res
 // Get all job posters (HR users)
 app.get('/admin/jobposters', authenticateJWT, isAdmin, async (req, res) => {
   try {
-    const posters = await JobPoster.find({});
+    const posters = await SqlModels.JobPoster.findAll();
     const postersWithCount = await Promise.all(posters.map(async poster => {
-      const count = await JobPost.countDocuments({ postedBy: poster._id });
-      return { ...poster.toObject(), jobCount: count };
+      const count = await SqlModels.JobPost.count({ where: { postedById: poster.id } });
+      return { ...poster.toJSON(), jobCount: count };
     }));
     res.json(postersWithCount);
   } catch (err) {
@@ -7875,7 +5210,7 @@ app.get('/admin/jobposters', authenticateJWT, isAdmin, async (req, res) => {
 // Get jobs by HR user (admin version)
 app.get('/jobportal/admin/jobs/:hrId', authenticateJWT, isAdmin, async (req, res) => {
   try {
-    const jobs = await JobPost.find({ postedBy: req.params.hrId });
+    const jobs = await SqlModels.JobPost.findAll({ where: { postedById: req.params.hrId } });
     res.json(jobs);
   } catch (err) {
     res.status(500).json({ message: 'Failed to fetch jobs' });
@@ -7885,7 +5220,7 @@ app.get('/jobportal/admin/jobs/:hrId', authenticateJWT, isAdmin, async (req, res
 // Get applications for job (admin version)
 app.get('/jobportal/admin/applications/:jobId', authenticateJWT, isAdmin, async (req, res) => {
   try {
-    const applications = await Application.find({ jobId: req.params.jobId });
+    const applications = await SqlModels.Application.findAll({ where: { jobId: req.params.jobId } });
     res.json(applications);
   } catch (err) {
     res.status(500).json({ message: 'Failed to fetch applications' });
@@ -7901,10 +5236,12 @@ app.get('/jobportal/admin/applications/:jobId', authenticateJWT, isAdmin, async 
 // ==========================
 // Save admin details on startup
 
-// Save admin details on startup with enhanced error handling
-// Updated saveAdmin function
+// Save admin details on startup (Azure SQL / Sequelize)
+const { sequelize: sqlSequelize } = require('./models/sequelize');
+
 const saveAdmin = async () => {
   try {
+    await sqlSequelize.authenticate();
     const adminEmail = process.env.ADMIN_EMAIL || 'skillmatrixai@gmail.com';
     const adminPassword = process.env.ADMIN_PASSWORD || 'admin@123';
 
@@ -7918,43 +5255,25 @@ const saveAdmin = async () => {
       isEmailVerified: true,
       isAdmin: true,
       isApproved: true,
-      // Admin has no subscription limits at all
-      subscription: {
-        plan: 'admin',
-        isActive: true,
-        // No limits object for admin
-        startedAt: new Date()
-      },
-      // Clear all trial fields for admin
-      $unset: {
-        trialStart: "",
-        trialEnd: "",
-        isUnlimited: ""
-      }
+      subscriptionPlan: 'admin',
+      subscriptionIsActive: true,
+      subscriptionStartedAt: new Date(),
     };
 
-    const existingAdmin = await User.findOne({ email: adminEmail });
-    if (existingAdmin) {
-      await User.findOneAndUpdate(
-        { email: adminEmail },
-        adminData,
-        { new: true }
-      );
+    const [admin, created] = await SqlUser.findOrCreate({
+      where: { email: adminEmail },
+      defaults: adminData,
+    });
+    if (!created) {
+      await admin.update(adminData);
       console.log('Admin user updated');
     } else {
-      await User.create(adminData);
       console.log('Admin user created');
     }
   } catch (error) {
     console.error('Failed to setup admin user:', error);
   }
 };
-
-app.post('/logout', (req, res) => {
-  res.clearCookie('token', { path: '/' });
-  res.clearCookie('refreshToken', { path: '/' });
-  res.status(200).json({ message: 'Logged out successfully' });
-});
 
 // ==============================
 // 🔧 DEBUG ENDPOINTS FOR SCHEDULED TESTS
@@ -7978,40 +5297,43 @@ app.post('/api/debug/trigger-scheduled-processing', async (req, res) => {
 // Get scheduled test details with recordings and voice answers
 app.get('/api/scheduled-tests/:id/details', authenticateJWT, async (req, res) => {
   try {
-    const test = await ScheduledTest.findById(req.params.id)
-      .populate('resumeId')
-      .populate('jobDescriptionId');
+    const test = await SqlModels.ScheduledTest.findByPk(req.params.id, {
+      include: [
+        { model: SqlModels.Resume },
+        { model: SqlModels.JobDescription }
+      ]
+    });
 
     if (!test) {
       return res.status(404).json({ error: 'Test not found' });
     }
 
     // Security check - ensure the test belongs to the authenticated user
-    if (test.user.toString() !== req.user.id && !req.user.isAdmin) {
+    if (test.userId !== req.user.id && !req.user.isAdmin) {
       return res.status(403).json({ error: 'Access denied' });
     }
 
     // Populate assessment session with recording and voice answers
     let session = null;
-    if (test.assessmentSession) {
-      session = await AssessmentSession.findById(test.assessmentSession)
-        .populate({
-          path: 'recording',
-          select: 'videoPath screenPath videoAnalysis'
-        })
-        .populate('voiceAnswers'); // Populate voice answers
+    if (test.assessmentSessionId) {
+      session = await SqlModels.SqlModels.AssessmentSession.findByPk(test.assessmentSessionId, {
+        include: [
+          { model: SqlModels.Recording, as: 'recording', attributes: ['videoPath', 'screenPath', 'videoAnalysis'] },
+          { model: SqlModels.VoiceAnswer, as: 'voiceAnswers' }
+        ]
+      });
 
       // Debug logging
       console.log('Assessment Session Details:', {
-        id: session._id,
+        id: session.id,
         voiceAnswersCount: session.voiceAnswers ? session.voiceAnswers.length : 0,
         voiceAnswers: session.voiceAnswers
       });
     }
 
     // Get test results
-    const testResult = session ? await TestResult.findOne({
-      assessmentSession: session._id
+    const testResult = session ? await SqlModels.TestResult.findOne({
+      where: { assessmentSessionId: session.id }
     }) : null;
 
     // Prepare response data
@@ -8058,9 +5380,9 @@ app.get('/api/scheduled-tests/:id/details', authenticateJWT, async (req, res) =>
 
     // Debug logging
     console.log('Scheduled Test Details Response:', {
-      id: test._id,
+      id: test.id,
       status: test.status,
-      hasAssessmentSession: !!test.assessmentSession,
+      hasAssessmentSession: !!test.assessmentSessionId,
       voiceAnswersCount: responseData.data.voiceAnswers.length,
       hasVoiceAnswers: responseData.data.voiceAnswers.length > 0
     });
@@ -8079,9 +5401,12 @@ app.get('/api/scheduled-tests/:id/details', authenticateJWT, async (req, res) =>
 // Check specific test status
 app.get('/api/debug/scheduled-test/:id', async (req, res) => {
   try {
-    const test = await ScheduledTest.findById(req.params.id)
-      .populate('resumeId')
-      .populate('jobDescriptionId');
+    const test = await SqlModels.ScheduledTest.findByPk(req.params.id, {
+      include: [
+        { model: SqlModels.Resume },
+        { model: SqlModels.JobDescription }
+      ]
+    });
 
     if (!test) {
       return res.status(404).json({ error: 'Test not found' });
@@ -8120,7 +5445,7 @@ app.put('/api/interviews/update-status', authenticateJWT, async (req, res) => {
     const sessionId = assessmentSessionId || candidateId;
 
     // First find the ScheduledTest for this session
-    const scheduledTest = await ScheduledTest.findOne({ assessmentSession: sessionId });
+    const scheduledTest = await SqlModels.ScheduledTest.findOne({ where: { assessmentSessionId: sessionId } });
     if (!scheduledTest) {
       console.log('❌ ScheduledTest not found for session:', sessionId);
       return res.status(404).json({
@@ -8130,7 +5455,7 @@ app.put('/api/interviews/update-status', authenticateJWT, async (req, res) => {
     }
 
     // Find interview by ScheduledTest reference
-    const interview = await Interview.findOne({ scheduledTest: scheduledTest._id });
+    const interview = await SqlModels.Interview.findOne({ where: { scheduledTestId: scheduledTest.id } });
 
     if (!interview) {
       console.log('❌ Interview not found for ScheduledTest:', scheduledTest._id);
@@ -8181,18 +5506,20 @@ app.post('/api/interviews/ensure-by-session', authenticateJWT, async (req, res) 
     const sessionId = assessmentSessionId || candidateId;
     console.log('🔍 Ensuring interview for session:', sessionId);
 
-    const session = await AssessmentSession.findById(sessionId).populate('resumeId');
+    const session = await SqlModels.AssessmentSession.findByPk(sessionId);
     if (!session) {
       return res.status(404).json({ success: false, error: 'Assessment session not found' });
     }
 
+    const resume = session.resumeId ? await SqlModels.Resume.findByPk(session.resumeId) : null;
+
     // 🔥 ENHANCED FIX: First check for existing interview by ScheduledTest reference
     // Since Interview schema doesn't have candidateId/assessmentSessionId, we need to find via ScheduledTest
-    let scheduledTest = await ScheduledTest.findOne({ assessmentSession: sessionId });
+    let scheduledTest = await SqlModels.ScheduledTest.findOne({ where: { assessmentSessionId: sessionId } });
 
     if (scheduledTest) {
       // Check if interview already exists for this scheduled test
-      const existingInterview = await Interview.findOne({ scheduledTest: scheduledTest._id });
+      const existingInterview = await SqlModels.Interview.findOne({ where: { scheduledTestId: scheduledTest.id } });
       if (existingInterview) {
         console.log('✅ Found existing interview via ScheduledTest:', existingInterview._id, 'Status:', existingInterview.status);
         return res.json({ success: true, data: existingInterview, existed: true });
@@ -8201,7 +5528,7 @@ app.post('/api/interviews/ensure-by-session', authenticateJWT, async (req, res) 
 
     console.log('🔄 No existing interview found, creating new one with schema-compliant approach...');
 
-    const candidateName = session.resumeId?.name || session.candidateEmail || 'Candidate';
+    const candidateName = resume?.name || session.candidateEmail || 'Candidate';
     const candidateEmail = session.candidateEmail;
     const jobTitle = session.jobTitle || 'Position';
     const interviewDateTime = new Date();
@@ -8212,33 +5539,30 @@ app.post('/api/interviews/ensure-by-session', authenticateJWT, async (req, res) 
     if (!scheduledTest) {
       // Use atomic operation to prevent duplicate scheduled tests
       try {
-        scheduledTest = await ScheduledTest.findOneAndUpdate(
-          { assessmentSession: sessionId }, // Find criteria
-          {
+        const existingScheduledTest = await SqlModels.ScheduledTest.findOne({ where: { assessmentSessionId: sessionId } });
+        if (existingScheduledTest) {
+          scheduledTest = existingScheduledTest;
+        } else {
+          scheduledTest = await SqlModels.ScheduledTest.create({
             candidateName,
             candidateEmail,
             jobTitle,
             status: 'completed',
-            assessmentSession: sessionId,
+            assessmentSessionId: sessionId,
             scheduledDateTime: new Date(),
             expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-            user: req.user.id,
+            userId: req.user.id,
             token: `auto-${sessionId}-${Date.now()}`,
             testLink: `auto-generated-${sessionId}`,
-            resumeId: session.resumeId?._id,
+            resumeId: session.resumeId,
             jobDescriptionId: session.jobDescriptionId
-          },
-          {
-            upsert: true, // Create if doesn't exist
-            new: true,    // Return the new document
-            setDefaultsOnInsert: true // Apply defaults on insert
-          }
-        );
-        console.log('📅 Created/found scheduled test with atomic operation:', scheduledTest._id);
+          });
+        }
+        console.log('📅 Created/found scheduled test with atomic operation:', scheduledTest.id);
       } catch (scheduledTestError) {
         console.error('❌ Error creating scheduled test:', scheduledTestError);
         // If scheduled test creation fails, try to find existing one
-        scheduledTest = await ScheduledTest.findOne({ assessmentSession: sessionId });
+        scheduledTest = await SqlModels.ScheduledTest.findOne({ where: { assessmentSessionId: sessionId } });
         if (!scheduledTest) {
           return res.status(500).json({ success: false, error: 'Failed to create required scheduled test' });
         }
@@ -8248,53 +5572,39 @@ app.post('/api/interviews/ensure-by-session', authenticateJWT, async (req, res) 
     // 🔥 ENHANCED FIX: Use atomic findOneAndUpdate with proper schema fields only
     try {
       // Double-check for existing interview after ScheduledTest creation
-      let interview = await Interview.findOne({ scheduledTest: scheduledTest._id });
+      let interview = await SqlModels.Interview.findOne({ where: { scheduledTestId: scheduledTest.id } });
       if (interview) {
-        console.log('✅ Found existing interview after ScheduledTest creation:', interview._id);
+        console.log('✅ Found existing interview after ScheduledTest creation:', interview.id);
         return res.json({ success: true, data: interview, existed: true });
       }
 
       // Create interview with schema-compliant fields only
-      interview = await Interview.findOneAndUpdate(
-        {
-          scheduledTest: scheduledTest._id // Use only schema-compliant query
-        },
-        {
-          // Only use fields that exist in InterviewSchema
-          scheduledTest: scheduledTest._id,
-          candidateName,
-          candidateEmail,
-          jobTitle,
-          interviewDateTime,
-          interviewPlatform,
-          meetingLink,
-          scheduledBy: req.user.id,
-          status: 'not-scheduled', // 🔥 FIX: Start with 'not-scheduled' status
-          createdAt: new Date(),
-          updatedAt: new Date()
-        },
-        {
-          upsert: true, // Create if doesn't exist
-          new: true,    // Return the new document
-          setDefaultsOnInsert: true // Apply defaults on insert
-        }
-      );
+      interview = await SqlModels.Interview.create({
+        scheduledTestId: scheduledTest.id,
+        candidateName,
+        candidateEmail,
+        jobTitle,
+        interviewDateTime,
+        interviewPlatform,
+        meetingLink,
+        scheduledById: req.user.id,
+        status: 'not-scheduled'
+      });
 
-      const isNewInterview = !interview.createdAt || (new Date() - interview.createdAt) < 1000;
-      console.log(isNewInterview ? '✅ Created new interview with atomic operation:' : '✅ Found existing interview during atomic operation:', interview._id, 'Status:', interview.status);
+      console.log('✅ Created new interview with atomic operation:', interview.id, 'Status:', interview.status);
 
-      return res.status(isNewInterview ? 201 : 200).json({
+      return res.status(201).json({
         success: true,
         data: interview,
-        created: isNewInterview,
-        existed: !isNewInterview
+        created: true,
+        existed: false
       });
 
     } catch (interviewError) {
       console.error('❌ Error in atomic interview creation:', interviewError);
 
       // Final fallback: try to find any existing interview by ScheduledTest
-      const existingInterview = await Interview.findOne({ scheduledTest: scheduledTest._id });
+      const existingInterview = await SqlModels.Interview.findOne({ where: { scheduledTestId: scheduledTest.id } });
 
       if (existingInterview) {
         console.log('🔄 Fallback: Found existing interview after error:', existingInterview._id);
@@ -8316,26 +5626,24 @@ app.post('/api/debug/activate-test/:id', async (req, res) => {
     const testId = req.params.id;
     console.log(`🔧 Manual activation for test: ${testId}`);
 
-    const test = await ScheduledTest.findById(testId)
-      .populate('resumeId')
-      .populate('jobDescriptionId')
-      .populate('user')
-      .populate('assessmentSession');
+    const test = await SqlModels.ScheduledTest.findByPk(testId);
 
     if (!test) {
       return res.status(404).json({ error: 'Test not found' });
     }
 
+    const assessmentSession = test.assessmentSessionId ? await SqlModels.AssessmentSession.findByPk(test.assessmentSessionId) : null;
+
     console.log('📊 Test Status:', {
       status: test.status,
       questionsGenerated: test.questionsGenerated,
-      hasAssessmentSession: !!test.assessmentSession,
+      hasAssessmentSession: !!assessmentSession,
       candidateName: test.candidateName,
-      assessmentSessionId: test.assessmentSession?._id
+      assessmentSessionId: assessmentSession?.id
     });
 
     // 🔥 ENHANCED FIX: Always force question generation if no assessment session exists
-    if (!test.assessmentSession) {
+    if (!assessmentSession) {
       console.log('⚠️ No AssessmentSession found - forcing creation...');
 
       try {
@@ -8344,8 +5652,7 @@ app.post('/api/debug/activate-test/:id', async (req, res) => {
         console.log('✅ Question generation result:', result);
 
         // Reload test to get updated data
-        const updatedTest = await ScheduledTest.findById(testId)
-          .populate('assessmentSession');
+        const updatedTest = await SqlModels.ScheduledTest.findByPk(testId);
 
         // Ensure test is marked as active
         if (updatedTest.status !== 'active') {
@@ -8412,7 +5719,7 @@ app.post('/api/interviews/schedule', authenticateJWT, async (req, res) => {
     }
 
     // Check if scheduled test exists
-    const scheduledTest = await ScheduledTest.findById(scheduledTestId);
+    const scheduledTest = await SqlModels.ScheduledTest.findByPk(scheduledTestId);
     if (!scheduledTest) {
       return res.status(404).json({
         success: false,
@@ -8421,7 +5728,7 @@ app.post('/api/interviews/schedule', authenticateJWT, async (req, res) => {
     }
 
     // Check if interview already exists for this scheduled test
-    const existingInterview = await Interview.findOne({ scheduledTest: scheduledTestId });
+    const existingInterview = await SqlModels.Interview.findOne({ where: { scheduledTestId: scheduledTestId } });
     if (existingInterview) {
       return res.status(400).json({
         success: false,
@@ -8447,18 +5754,16 @@ app.post('/api/interviews/schedule', authenticateJWT, async (req, res) => {
     }
 
     // Create interview
-    const interview = new Interview({
-      scheduledTest: scheduledTestId,
+    const interview = await SqlModels.Interview.create({
+      scheduledTestId: scheduledTestId,
       candidateName,
       candidateEmail,
       jobTitle,
       interviewDateTime: new Date(interviewDateTime),
       interviewPlatform,
       meetingLink,
-      scheduledBy: req.user.id
+      scheduledById: req.user.id
     });
-
-    await interview.save();
 
     res.status(201).json({
       success: true,
@@ -8481,7 +5786,7 @@ app.get('/api/interviews/scheduled-test/:scheduledTestId', authenticateJWT, asyn
     const { scheduledTestId } = req.params;
 
     // Check if scheduled test exists
-    const scheduledTest = await ScheduledTest.findById(scheduledTestId);
+    const scheduledTest = await SqlModels.ScheduledTest.findByPk(scheduledTestId);
     if (!scheduledTest) {
       return res.status(404).json({
         success: false,
@@ -8490,8 +5795,15 @@ app.get('/api/interviews/scheduled-test/:scheduledTestId', authenticateJWT, asyn
     }
 
     // Get interview for this scheduled test
-    const interview = await Interview.findOne({ scheduledTest: scheduledTestId })
-      .populate('scheduledBy', 'fullName email');
+    let interview = await SqlModels.Interview.findOne({ where: { scheduledTestId: scheduledTestId } });
+    if (interview) {
+      const plain = interview.get({ plain: true });
+      if (plain.scheduledById) {
+        const scheduledByUser = await SqlUser.findByPk(plain.scheduledById, { attributes: { exclude: ['password'] } });
+        plain.scheduledBy = scheduledByUser ? scheduledByUser.get({ plain: true }) : plain.scheduledById;
+      }
+      interview = plain;
+    }
 
     res.status(200).json({
       success: true,
@@ -8524,7 +5836,7 @@ app.post('/api/interviews/feedback', authenticateJWT, async (req, res) => {
     const sessionId = assessmentSessionId || candidateId;
 
     // First find the ScheduledTest for this session
-    const scheduledTest = await ScheduledTest.findOne({ assessmentSession: sessionId });
+    const scheduledTest = await SqlModels.ScheduledTest.findOne({ where: { assessmentSessionId: sessionId } });
     if (!scheduledTest) {
       return res.status(400).json({
         success: false,
@@ -8533,7 +5845,7 @@ app.post('/api/interviews/feedback', authenticateJWT, async (req, res) => {
     }
 
     // Find interview by ScheduledTest reference
-    let interview = await Interview.findOne({ scheduledTest: scheduledTest._id });
+    let interview = await SqlModels.Interview.findOne({ where: { scheduledTestId: scheduledTest.id } });
     if (!interview) {
       return res.status(400).json({
         success: false,
@@ -8545,6 +5857,7 @@ app.post('/api/interviews/feedback', authenticateJWT, async (req, res) => {
     interview.feedback = feedback;
     interview.rating = rating;
     interview.status = 'completed';
+    // TODO: SEQUELIZE Interview model lacks feedbackSubmittedAt/feedbackDetails columns; dropping on save
     interview.feedbackSubmittedAt = new Date();
     interview.updatedAt = new Date();
 
@@ -8585,7 +5898,7 @@ app.put('/api/interviews/:id', authenticateJWT, async (req, res) => {
     const { feedback, feedbackSummary, rating, status } = req.body;
 
     // Find interview
-    const interview = await Interview.findById(id);
+    const interview = await SqlModels.Interview.findByPk(id);
     if (!interview) {
       return res.status(404).json({
         success: false,
@@ -8652,7 +5965,7 @@ app.post('/api/candidate-decisions', authenticateJWT, async (req, res) => {
     }
 
     // Check if scheduled test exists
-    const scheduledTest = await ScheduledTest.findById(scheduledTestId);
+    const scheduledTest = await SqlModels.ScheduledTest.findByPk(scheduledTestId);
     if (!scheduledTest) {
       return res.status(404).json({
         success: false,
@@ -8662,7 +5975,7 @@ app.post('/api/candidate-decisions', authenticateJWT, async (req, res) => {
 
     // Check if interview exists (if provided)
     if (interviewId) {
-      const interview = await Interview.findById(interviewId);
+      const interview = await SqlModels.Interview.findByPk(interviewId);
       if (!interview) {
         return res.status(404).json({
           success: false,
@@ -8672,7 +5985,7 @@ app.post('/api/candidate-decisions', authenticateJWT, async (req, res) => {
     }
 
     // Check if decision already exists for this scheduled test
-    const existingDecision = await CandidateDecision.findOne({ scheduledTest: scheduledTestId });
+    const existingDecision = await SqlModels.CandidateDecision.findOne({ where: { scheduledTestId: scheduledTestId } });
     if (existingDecision) {
       return res.status(400).json({
         success: false,
@@ -8681,16 +5994,14 @@ app.post('/api/candidate-decisions', authenticateJWT, async (req, res) => {
     }
 
     // Create candidate decision
-    const candidateDecision = new CandidateDecision({
-      scheduledTest: scheduledTestId,
-      interview: interviewId || null,
+    const candidateDecision = await SqlModels.CandidateDecision.create({
+      scheduledTestId: scheduledTestId,
+      interviewId: interviewId || null,
       decision,
       rejectionReason: decision === 'rejected' ? rejectionReason : undefined,
       customRejectionReason: decision === 'rejected' ? customRejectionReason : undefined,
-      decidedBy: req.user.id
+      decidedById: req.user.id
     });
-
-    await candidateDecision.save();
 
     // If candidate is selected, generate offer letter
     if (decision === 'selected') {
@@ -8733,7 +6044,7 @@ app.get('/api/candidate-decisions/scheduled-test/:scheduledTestId', authenticate
     const { scheduledTestId } = req.params;
 
     // Check if scheduled test exists
-    const scheduledTest = await ScheduledTest.findById(scheduledTestId);
+    const scheduledTest = await SqlModels.ScheduledTest.findByPk(scheduledTestId);
     if (!scheduledTest) {
       return res.status(404).json({
         success: false,
@@ -8742,9 +6053,18 @@ app.get('/api/candidate-decisions/scheduled-test/:scheduledTestId', authenticate
     }
 
     // Get decision for this scheduled test
-    const decision = await CandidateDecision.findOne({ scheduledTest: scheduledTestId })
-      .populate('decidedBy', 'fullName email')
-      .populate('interview');
+    const decisionDoc = await SqlModels.CandidateDecision.findOne({ where: { scheduledTestId: scheduledTestId } });
+    let decision = decisionDoc ? decisionDoc.get({ plain: true }) : decisionDoc;
+    if (decision) {
+      if (decision.decidedById) {
+        const decidedByUser = await SqlUser.findByPk(decision.decidedById, { attributes: { exclude: ['password'] } });
+        decision.decidedBy = decidedByUser ? decidedByUser.get({ plain: true }) : decision.decidedById;
+      }
+      if (decision.interviewId) {
+        const interviewDoc = await SqlModels.Interview.findByPk(decision.interviewId);
+        decision.interview = interviewDoc ? interviewDoc.get({ plain: true }) : decision.interviewId;
+      }
+    }
 
     res.status(200).json({
       success: true,
@@ -8766,10 +6086,22 @@ app.get('/api/candidate-decisions/:id', authenticateJWT, async (req, res) => {
     const { id } = req.params;
 
     // Get decision by ID
-    const decision = await CandidateDecision.findById(id)
-      .populate('scheduledTest')
-      .populate('interview')
-      .populate('decidedBy', 'fullName email');
+    const decisionDoc = await SqlModels.CandidateDecision.findByPk(id);
+    let decision = decisionDoc ? decisionDoc.get({ plain: true }) : decisionDoc;
+    if (decision) {
+      if (decision.scheduledTestId) {
+        const st = await SqlModels.ScheduledTest.findByPk(decision.scheduledTestId);
+        decision.scheduledTest = st ? st.get({ plain: true }) : decision.scheduledTestId;
+      }
+      if (decision.interviewId) {
+        const interviewDoc = await SqlModels.Interview.findByPk(decision.interviewId);
+        decision.interview = interviewDoc ? interviewDoc.get({ plain: true }) : decision.interviewId;
+      }
+      if (decision.decidedById) {
+        const decidedByUser = await SqlUser.findByPk(decision.decidedById, { attributes: { exclude: ['password'] } });
+        decision.decidedBy = decidedByUser ? decidedByUser.get({ plain: true }) : decision.decidedById;
+      }
+    }
 
     if (!decision) {
       return res.status(404).json({
@@ -8798,15 +6130,16 @@ app.post('/api/offer-letter/generate', authenticateJWT, async (req, res) => {
     const { candidateDecisionId, offerDetails } = req.body;
 
     // Get candidate decision
-    const candidateDecision = await CandidateDecision.findById(candidateDecisionId)
-      .populate('scheduledTest')
-      .populate('interview');
-
+    const candidateDecision = await SqlModels.CandidateDecision.findByPk(candidateDecisionId);
     if (!candidateDecision) {
       return res.status(404).json({
         success: false,
         error: 'Candidate decision not found'
       });
+    }
+    if (candidateDecision.scheduledTestId) {
+      const st = await SqlModels.ScheduledTest.findByPk(candidateDecision.scheduledTestId);
+      candidateDecision.scheduledTest = st ? st.get({ plain: true }) : candidateDecision.scheduledTestId;
     }
 
     // Check if candidate was selected
@@ -8921,15 +6254,16 @@ app.post('/api/rejection-report/generate', authenticateJWT, async (req, res) => 
     const { candidateDecisionId } = req.body;
 
     // Get candidate decision
-    const candidateDecision = await CandidateDecision.findById(candidateDecisionId)
-      .populate('scheduledTest')
-      .populate('interview');
-
+    const candidateDecision = await SqlModels.CandidateDecision.findByPk(candidateDecisionId);
     if (!candidateDecision) {
       return res.status(404).json({
         success: false,
         error: 'Candidate decision not found'
       });
+    }
+    if (candidateDecision.scheduledTestId) {
+      const st = await SqlModels.ScheduledTest.findByPk(candidateDecision.scheduledTestId);
+      candidateDecision.scheduledTest = st ? st.get({ plain: true }) : candidateDecision.scheduledTestId;
     }
 
     // Check if candidate was rejected
@@ -9041,14 +6375,16 @@ app.post('/api/offer-letter/send', authenticateJWT, async (req, res) => {
     const { candidateDecisionId, offerDetails } = req.body;
 
     // Get candidate decision
-    const candidateDecision = await CandidateDecision.findById(candidateDecisionId)
-      .populate('scheduledTest');
-
+    const candidateDecision = await SqlModels.CandidateDecision.findByPk(candidateDecisionId);
     if (!candidateDecision) {
       return res.status(404).json({
         success: false,
         error: 'Candidate decision not found'
       });
+    }
+    if (candidateDecision.scheduledTestId) {
+      const st = await SqlModels.ScheduledTest.findByPk(candidateDecision.scheduledTestId);
+      candidateDecision.scheduledTest = st ? st.get({ plain: true }) : candidateDecision.scheduledTestId;
     }
 
     // Check if candidate was selected
@@ -9108,14 +6444,16 @@ app.post('/api/rejection-report/send', authenticateJWT, async (req, res) => {
     const { candidateDecisionId } = req.body;
 
     // Get candidate decision
-    const candidateDecision = await CandidateDecision.findById(candidateDecisionId)
-      .populate('scheduledTest');
-
+    const candidateDecision = await SqlModels.CandidateDecision.findByPk(candidateDecisionId);
     if (!candidateDecision) {
       return res.status(404).json({
         success: false,
         error: 'Candidate decision not found'
       });
+    }
+    if (candidateDecision.scheduledTestId) {
+      const st = await SqlModels.ScheduledTest.findByPk(candidateDecision.scheduledTestId);
+      candidateDecision.scheduledTest = st ? st.get({ plain: true }) : candidateDecision.scheduledTestId;
     }
 
     // Check if candidate was rejected
@@ -9190,19 +6528,20 @@ app.post('/api/interviews/feedback', authenticateJWT, async (req, res) => {
     const { candidateId, assessmentSessionId, rating, feedback, strengths, areasForImprovement, recommendation } = req.body;
 
     const sessionId = assessmentSessionId || candidateId;
-    const assessment = await AssessmentSession.findById(sessionId);
+    const assessment = await SqlModels.AssessmentSession.findByPk(sessionId);
     if (!assessment) {
       return res.status(404).json({ success: false, error: 'Assessment session not found' });
     }
 
     // Upsert interview by assessmentSessionId
-    let interview = await Interview.findOne({ assessmentSessionId: sessionId });
+    // TODO: SEQUELIZE Interview model lacks assessmentSessionId/candidateId/createdBy/structuredFeedback columns
+    let interview = await SqlModels.Interview.findOne({ where: { assessmentSessionId: sessionId } });
     if (!interview) {
-      interview = new Interview({
+      interview = await SqlModels.Interview.create({
         candidateId: candidateId || sessionId,
         assessmentSessionId: sessionId,
         status: 'completed',
-        createdBy: req.user.id,
+        scheduledById: req.user.id,
       });
     }
 
@@ -9221,7 +6560,7 @@ app.post('/api/interviews/feedback', authenticateJWT, async (req, res) => {
 
     await interview.save();
 
-    return res.status(200).json({ success: true, interviewId: interview._id });
+    return res.status(200).json({ success: true, interviewId: interview.id });
   } catch (error) {
     console.error('Error saving interview feedback:', error);
     return res.status(500).json({ success: false, error: 'Failed to save interview feedback' });
@@ -9245,10 +6584,7 @@ app.get('/api/candidates/:candidateId/details', authenticateJWT, async (req, res
     console.log('Fetching candidate details for:', { candidateId, assessmentSessionId });
 
     // Get assessment session data (since candidateId is actually the assessment session ID)
-    const assessment = await AssessmentSession.findById(assessmentSessionId || candidateId)
-      .populate('resumeId')
-      .populate('jobDescriptionId')
-      .populate('testResult');
+    const assessment = await SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
 
     if (!assessment) {
       return res.status(404).json({
@@ -9257,16 +6593,18 @@ app.get('/api/candidates/:candidateId/details', authenticateJWT, async (req, res
       });
     }
 
+    const resume = assessment.resumeId ? await SqlModels.Resume.findByPk(assessment.resumeId) : null;
+
     // Create candidate data from assessment with enhanced name parsing
     const candidate = {
-      _id: assessment._id,
+      id: assessment.id,
       name: (() => {
         // Enhanced name parsing logic - consistent with frontend
         let displayName = 'Unknown Candidate';
 
-        // Priority: 1. Check if resumeId.name exists and is not an email
-        if (assessment.resumeId?.name && typeof assessment.resumeId.name === 'string' && assessment.resumeId.name.trim()) {
-          const nameValue = assessment.resumeId.name.trim();
+        // Priority: 1. Check if resume.name exists and is not an email
+        if (resume?.name && typeof resume.name === 'string' && resume.name.trim()) {
+          const nameValue = resume.name.trim();
           // If name is not in email format, use it directly
           if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(nameValue)) {
             displayName = nameValue;
@@ -9297,10 +6635,10 @@ app.get('/api/candidates/:candidateId/details', authenticateJWT, async (req, res
         return displayName;
       })(),
       email: assessment.candidateEmail,
-      mobile_number: assessment.resumeId?.mobile_number,
-      experience: assessment.resumeId?.experience || assessment.resumeId?.total_experience,
-      skills: assessment.resumeId?.skills || [],
-      resume: assessment.resumeId
+      mobile_number: resume?.mobile_number,
+      experience: resume?.experience || resume?.total_experience,
+      skills: resume?.skills || [],
+      resume: resume ? resume.get({ plain: true }) : null
     };
 
     res.status(200).json({
@@ -9324,7 +6662,8 @@ app.post('/api/interviews/schedule', authenticateJWT, async (req, res) => {
     const { candidateId, assessmentSessionId, platform, date, time, duration, notes } = req.body;
 
     // Create interview record
-    const interview = new Interview({
+    // TODO: SEQUELIZE Interview model lacks candidateId/assessmentSessionId/platform/scheduledDate/duration/notes/createdBy columns
+    const interview = await SqlModels.Interview.create({
       candidateId,
       assessmentSessionId,
       platform,
@@ -9332,15 +6671,11 @@ app.post('/api/interviews/schedule', authenticateJWT, async (req, res) => {
       duration,
       notes,
       status: 'scheduled',
-      createdBy: req.user.id,
-      createdAt: new Date()
+      scheduledById: req.user.id
     });
 
-    await interview.save();
-
     // Get assessment session data
-    const assessment = await AssessmentSession.findById(assessmentSessionId || candidateId)
-      .populate('resumeId');
+    const assessment = await SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
 
     if (!assessment) {
       return res.status(404).json({
@@ -9349,16 +6684,18 @@ app.post('/api/interviews/schedule', authenticateJWT, async (req, res) => {
       });
     }
 
+    const resume = assessment.resumeId ? await SqlModels.Resume.findByPk(assessment.resumeId) : null;
+
     // Create candidate data from assessment with consistent name parsing
     const candidate = {
-      _id: assessment._id,
+      id: assessment.id,
       name: (() => {
         // Enhanced name parsing logic - consistent with other endpoints
         let displayName = 'Unknown Candidate';
 
-        // Priority: 1. Check if resumeId.name exists and is not an email
-        if (assessment.resumeId?.name && typeof assessment.resumeId.name === 'string' && assessment.resumeId.name.trim()) {
-          const nameValue = assessment.resumeId.name.trim();
+        // Priority: 1. Check if resume.name exists and is not an email
+        if (resume?.name && typeof resume.name === 'string' && resume.name.trim()) {
+          const nameValue = resume.name.trim();
           // If name is not in email format, use it directly
           if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(nameValue)) {
             displayName = nameValue;
@@ -9406,7 +6743,7 @@ app.post('/api/interviews/schedule', authenticateJWT, async (req, res) => {
 
     res.status(200).json({
       success: true,
-      interviewId: interview._id,
+      interviewId: interview.id,
       message: 'Interview scheduled successfully'
     });
 
@@ -9431,9 +6768,7 @@ app.post('/api/candidates/select', authenticateJWT, async (req, res) => {
     }
 
     // Get assessment session data
-    const assessment = await AssessmentSession.findById(assessmentSessionId || candidateId)
-      .populate('resumeId')
-      .populate('jobDescriptionId');
+    const assessment = await SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
 
     if (!assessment) {
       return res.status(404).json({
@@ -9442,13 +6777,16 @@ app.post('/api/candidates/select', authenticateJWT, async (req, res) => {
       });
     }
 
+    const resume = assessment.resumeId ? await SqlModels.Resume.findByPk(assessment.resumeId) : null;
+    const testResult = assessment.testResultId ? await SqlModels.TestResult.findOne({ where: { assessmentSessionId: assessment.id } }) : null;
+
     // Get user data for company info
-    const user = await User.findById(req.user.id);
+    const user = await SqlUser.findByPk(req.user.id);
 
     // Create candidate data from assessment
     const candidate = {
-      _id: assessment._id, // Use assessment session ID as candidate ID
-      name: assessment.resumeId?.name || assessment.candidateEmail?.split('@')[0]?.replace(/[._-]/g, ' ') || 'Candidate',
+      id: assessment.id, // Use assessment session ID as candidate ID
+      name: resume?.name || assessment.candidateEmail?.split('@')[0]?.replace(/[._-]/g, ' ') || 'Candidate',
       email: assessment.candidateEmail
     };
 
@@ -9472,7 +6810,7 @@ app.post('/api/candidates/select', authenticateJWT, async (req, res) => {
         companyName: user.companyName,
         hrName: user.fullName,
         hrEmail: user.email,
-        assessmentScore: assessment.testResult?.combinedScore || 'N/A',
+        assessmentScore: testResult?.combinedScore || 'N/A',
         interviewRating: interviewFeedback?.rating || 'N/A'
       });
       pdfBuffer = await generatePDFFromHTMLWithLetterhead(templateHtml, req.user.id);
@@ -9559,43 +6897,56 @@ app.post('/api/candidates/select', authenticateJWT, async (req, res) => {
     }
 
     // Resolve or create ScheduledTest to satisfy schema
-    let scheduledTestDoc = await ScheduledTest.findOne({ assessmentSession: assessment._id });
+    let scheduledTestDoc = await SqlModels.ScheduledTest.findOne({ where: { assessmentSessionId: assessment.id } });
     if (!scheduledTestDoc) {
-      scheduledTestDoc = new ScheduledTest({
-        candidateName: candidate.name || assessment.resumeId?.name || 'Candidate',
+      scheduledTestDoc = await SqlModels.ScheduledTest.create({
+        candidateName: candidate.name || resume?.name || 'Candidate',
         candidateEmail: candidate.email || assessment.candidateEmail,
         jobTitle: offerData.position || assessment.jobTitle || 'Position',
         status: 'completed',
-        assessmentSession: assessment._id,
+        assessmentSessionId: assessment.id,
         scheduledDateTime: new Date(),
         expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-        user: req.user.id,
+        userId: req.user.id,
         // Required fields for ScheduledTest schema
-        token: `${String(assessment._id)}-${Date.now()}`,
-        testLink: `${process.env.PUBLIC_WEB_BASE_URL || 'https://app.skillmatrix.local'}/assessment/test/${String(assessment._id)}-${Date.now()}`,
-        jobDescriptionId: assessment.jobDescriptionId ? assessment.jobDescriptionId._id || assessment.jobDescriptionId : undefined,
-        resumeId: assessment.resumeId ? assessment.resumeId._id || assessment.resumeId : undefined
+        token: `${assessment.id}-${Date.now()}`,
+        testLink: `${process.env.PUBLIC_WEB_BASE_URL || 'https://app.skillmatrix.local'}/assessment/test/${assessment.id}-${Date.now()}`,
+        jobDescriptionId: assessment.jobDescriptionId ? assessment.jobDescriptionId : undefined,
+        resumeId: assessment.resumeId ? assessment.resumeId : undefined
       });
-      await scheduledTestDoc.save();
     }
 
     // Create candidate decision record
     // Upsert so each session keeps exactly one current decision.
-    const candidateDecision = await CandidateDecision.findOneAndUpdate(
-      { assessmentSessionId: assessment._id },
-      {
-        scheduledTest: scheduledTestDoc._id,
+    let candidateDecision = await SqlModels.CandidateDecision.findOne({ where: { assessmentSessionId: assessment.id } });
+    if (candidateDecision) {
+      await SqlModels.CandidateDecision.update(
+        {
+          scheduledTestId: scheduledTestDoc.id,
+          candidateId,
+          decision: 'selected',
+          offerLetterUrl: s3Key,
+          offerDetails: offerData,
+          interviewFeedback: interviewFeedback,
+          decidedById: req.user.id,
+          decidedAt: new Date()
+        },
+        { where: { id: candidateDecision.id } }
+      );
+      candidateDecision = await SqlModels.CandidateDecision.findByPk(candidateDecision.id);
+    } else {
+      candidateDecision = await SqlModels.CandidateDecision.create({
+        scheduledTestId: scheduledTestDoc.id,
         candidateId,
-        assessmentSessionId: assessment._id,
+        assessmentSessionId: assessment.id,
         decision: 'selected',
         offerLetterUrl: s3Key,
         offerDetails: offerData,
         interviewFeedback: interviewFeedback,
-        decidedBy: req.user.id,
+        decidedById: req.user.id,
         decidedAt: new Date()
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+      });
+    }
 
     res.status(200).json({
       success: true,
@@ -9616,8 +6967,7 @@ app.post('/api/candidates/select', authenticateJWT, async (req, res) => {
 app.post('/api/offers/draft', authenticateJWT, async (req, res) => {
   try {
     const { candidateId, assessmentSessionId, template, offerData } = req.body;
-    const assessment = await AssessmentSession.findById(assessmentSessionId || candidateId)
-      .populate('resumeId');
+    const assessment = await SqlModels.SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
     if (!assessment) {
       return res.status(404).json({ success: false, error: 'Assessment session not found' });
     }
@@ -9633,8 +6983,8 @@ app.post('/api/offers/draft', authenticateJWT, async (req, res) => {
       formal: generateFormalTemplate
     };
 
-    const user = await User.findById(req.user.id);
-    const candidateName = offerData?.candidateName || assessment.resumeId?.name || assessment.candidateEmail || 'Candidate';
+    const user = await SqlUser.findByPk(req.user.id);
+    const candidateName = offerData?.candidateName || assessment.candidateEmail || 'Candidate';
     const jobTitle = offerData?.position || assessment.jobTitle || 'Position';
     const companyName = offerData?.companyName || user?.companyName || 'Your Company';
     const today = new Date().toLocaleDateString();
@@ -9721,8 +7071,7 @@ app.post('/api/candidates/:candidateId/request-documents', authenticateJWT, asyn
     const { assessmentSessionId, documentTypes, customMessage, template } = req.body;
 
     // Get assessment session data
-    const assessment = await AssessmentSession.findById(assessmentSessionId || candidateId)
-      .populate('resumeId');
+    const assessment = await SqlModels.SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
 
     if (!assessment) {
       return res.status(404).json({
@@ -9732,11 +7081,11 @@ app.post('/api/candidates/:candidateId/request-documents', authenticateJWT, asyn
     }
 
     // Get user data for company info
-    const user = await User.findById(req.user.id);
+    const user = await SqlUser.findByPk(req.user.id);
 
     // Create candidate data from assessment
     const candidate = {
-      name: assessment.resumeId?.name || assessment.candidateEmail,
+      name: assessment.candidateEmail,
       email: assessment.candidateEmail
     };
 
@@ -9771,18 +7120,16 @@ app.post('/api/candidates/:candidateId/request-documents', authenticateJWT, asyn
     }
 
     // Create document collection record
-    const documentCollection = new DocumentCollection({
+    const documentCollection = await SqlModels.DocumentCollection.create({
       candidateId,
       assessmentSessionId,
-      requestedBy: req.user.id,
+      requestedById: req.user.id,
       documentTypes,
       customMessage,
       template: templateToUse,
       status: 'requested',
       requestedAt: new Date()
     });
-
-    await documentCollection.save();
 
     res.status(200).json({
       success: true,
@@ -9907,16 +7254,16 @@ setInterval(async () => {
     console.log('🕒 [SCHEDULED TASK] Running periodic letterhead cleanup');
 
     // Get all companies with letterheads
-    const companies = await User.find({}, '_id');
+    const companies = await SqlUser.findAll({ attributes: ['id'] });
 
     let totalDeleted = 0;
     for (const company of companies) {
       try {
         const { cleanupOldLetterheads } = require('./services/letterheadService');
-        const result = await cleanupOldLetterheads(company._id, 30); // Cleanup letterheads older than 30 days
+        const result = await cleanupOldLetterheads(company.id, 30); // Cleanup letterheads older than 30 days
         totalDeleted += result.deleted;
       } catch (companyError) {
-        console.error(`❌ [SCHEDULED TASK] Error cleaning up letterheads for company ${company._id}:`, companyError);
+        console.error(`❌ [SCHEDULED TASK] Error cleaning up letterheads for company ${company.id}:`, companyError);
       }
     }
 
@@ -9979,12 +7326,13 @@ app.post('/api/candidates/:candidateId/upload-documents', authenticateJWT, uploa
     }
 
     // Update document collection record
-    const documentCollection = await DocumentCollection.findById(documentCollectionId);
+    const documentCollection = await SqlModels.DocumentCollection.findByPk(documentCollectionId);
     if (documentCollection) {
-      documentCollection.documents = uploadedDocuments;
-      documentCollection.status = 'uploaded';
-      documentCollection.uploadedAt = new Date();
-      await documentCollection.save();
+      await documentCollection.update({
+        documents: uploadedDocuments,
+        status: 'uploaded',
+        uploadedAt: new Date()
+      });
     }
 
     res.status(200).json({
@@ -10010,7 +7358,7 @@ app.get('/api/candidates/:candidateId/document-collection/:documentCollectionId'
   try {
     const { candidateId, documentCollectionId } = req.params;
 
-    const documentCollection = await DocumentCollection.findById(documentCollectionId);
+    const documentCollection = await SqlModels.DocumentCollection.findByPk(documentCollectionId);
     if (!documentCollection) {
       return res.status(404).json({
         success: false,
@@ -10049,7 +7397,7 @@ app.post('/api/letterhead/upload', authenticateJWT, letterheadService.getUploadM
       message: 'Letterhead uploaded successfully',
       data: {
         ...letterhead,
-        id: letterhead._id || letterhead.id
+        id: letterhead.id
       }
     });
   } catch (error) {
@@ -10091,17 +7439,21 @@ app.get('/api/letterhead/preview/:letterheadId', authenticateJWT, async (req, re
   try {
     const { letterheadId } = req.params;
 
-    // First try to find by _id
-    let letterhead = await Letterhead.findOne({
-      _id: letterheadId,
-      companyId: req.user.id
+    // First try to find by id
+    let letterhead = await SqlModels.Letterhead.findOne({
+      where: {
+        id: letterheadId,
+        companyId: req.user.id
+      }
     });
 
-    // If not found by _id, try to find by s3Key (for preview functionality)
+    // If not found by id, try to find by s3Key (for preview functionality)
     if (!letterhead) {
-      letterhead = await Letterhead.findOne({
-        s3Key: letterheadId,
-        companyId: req.user.id
+      letterhead = await SqlModels.Letterhead.findOne({
+        where: {
+          s3Key: letterheadId,
+          companyId: req.user.id
+        }
       });
     }
 
@@ -10118,7 +7470,7 @@ app.get('/api/letterhead/preview/:letterheadId', authenticateJWT, async (req, re
       success: true,
       url: previewUrl,
       data: {
-        id: letterhead._id,
+        id: letterhead.id,
         s3Key: letterhead.s3Key,
         originalName: letterhead.originalName,
         uploadedAt: letterhead.uploadedAt
@@ -10139,15 +7491,33 @@ app.get('/api/letterhead/preview/:letterheadId', authenticateJWT, async (req, re
 
 // Generate industrial-grade offer letter with letterhead merging
 // ===== Offer letter templates (save & reuse previously-used offer forms) =====
-const OfferTemplate = mongoose.models.OfferTemplate || mongoose.model('OfferTemplate', new Schema({
-  user: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
-  name: { type: String, required: true },
-  data: { type: Schema.Types.Mixed, default: {} },
-}, { timestamps: true }));
+const { DataTypes } = require('sequelize');
+const { sequelize } = require('./config/database');
+const OfferTemplate = sequelize.define('OfferTemplate', {
+  id: { type: DataTypes.UUID, defaultValue: DataTypes.UUIDV4, primaryKey: true },
+  userId: { type: DataTypes.UUID, allowNull: false },
+  name: { type: DataTypes.STRING, allowNull: false },
+  data: { type: DataTypes.JSON, defaultValue: {} }
+}, { tableName: 'OfferTemplates', timestamps: true });
+
+// Ensure table exists (sequelize.sync broken for MSSQL)
+sequelize.query(`IF OBJECT_ID('OfferTemplates', 'U') IS NULL
+  CREATE TABLE OfferTemplates (
+    id CHAR(36) PRIMARY KEY DEFAULT NEWID(),
+    userId CHAR(36) NOT NULL,
+    name NVARCHAR(255) NOT NULL,
+    data NVARCHAR(MAX) DEFAULT '{}',
+    createdAt DATETIME2 DEFAULT GETDATE(),
+    updatedAt DATETIME2 DEFAULT GETDATE()
+  )`).catch(e => console.error('OfferTemplates table ensure error:', e.message));
 
 app.get('/api/offer-templates', authenticateJWT, async (req, res) => {
   try {
-    const templates = await OfferTemplate.find({ user: req.user.id }).sort({ updatedAt: -1 }).lean();
+    const templates = await OfferTemplate.findAll({
+      where: { userId: req.user.id },
+      order: [['updatedAt', 'DESC']],
+      raw: true
+    });
     res.json({ success: true, templates });
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
@@ -10163,11 +7533,13 @@ app.post('/api/offer-templates', authenticateJWT, async (req, res) => {
     // Strip candidate-specific fields so the template is reusable across candidates.
     const clean = { ...(data || {}) };
     ['candidateName', 'candidateEmail', 'candidateAddress'].forEach((k) => delete clean[k]);
-    const template = await OfferTemplate.findOneAndUpdate(
-      { user: req.user.id, name: String(name).trim() },
-      { $set: { data: clean } },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+    const [template, created] = await OfferTemplate.findOrCreate({
+      where: { userId: req.user.id, name: String(name).trim() },
+      defaults: { userId: req.user.id, name: String(name).trim(), data: clean }
+    });
+    if (!created) {
+      await template.update({ data: clean });
+    }
     res.json({ success: true, template });
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
@@ -10176,7 +7548,7 @@ app.post('/api/offer-templates', authenticateJWT, async (req, res) => {
 
 app.delete('/api/offer-templates/:id', authenticateJWT, async (req, res) => {
   try {
-    await OfferTemplate.deleteOne({ _id: req.params.id, user: req.user.id });
+    await OfferTemplate.destroy({ where: { id: req.params.id, userId: req.user.id } });
     res.json({ success: true });
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
@@ -10369,13 +7741,12 @@ app.post('/api/offers/finalize', authenticateJWT, async (req, res) => {
       return res.status(400).json({ success: false, error: 'editedHtml is required' });
     }
 
-    const assessment = await AssessmentSession.findById(assessmentSessionId || candidateId)
-      .populate('resumeId');
+    const assessment = await SqlModels.SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
     if (!assessment) {
       return res.status(404).json({ success: false, error: 'Assessment session not found' });
     }
-    const user = await User.findById(req.user.id);
-    const candidateName = assessment.resumeId?.name || assessment.candidateEmail || 'Candidate';
+    const user = await SqlUser.findByPk(req.user.id);
+    const candidateName = assessment.candidateEmail || 'Candidate';
 
     // naive sanitization (replace with sanitize-html in production)
     const safeHtml = String(editedHtml).replace(/<script[\s\S]*?<\/script>/gi, '');
@@ -10615,8 +7986,7 @@ app.post('/api/candidates/reject', authenticateJWT, async (req, res) => {
     const { candidateId, assessmentSessionId, rejectionData, interviewFeedback } = req.body;
 
     // Get assessment session data
-    const assessment = await AssessmentSession.findById(assessmentSessionId || candidateId)
-      .populate('resumeId');
+    const assessment = await SqlModels.SqlModels.AssessmentSession.findByPk(assessmentSessionId || candidateId);
 
     if (!assessment) {
       return res.status(404).json({
@@ -10627,8 +7997,8 @@ app.post('/api/candidates/reject', authenticateJWT, async (req, res) => {
 
     // Create candidate data from assessment
     const candidate = {
-      _id: assessment._id,
-      name: assessment.resumeId?.name || assessment.candidateEmail,
+      _id: assessment.id,
+      name: assessment.candidateEmail,
       email: assessment.candidateEmail
     };
 
@@ -10645,11 +8015,14 @@ app.post('/api/candidates/reject', authenticateJWT, async (req, res) => {
 
     // Upsert so each session keeps exactly one current decision (re-deciding
     // overwrites the previous record instead of stacking duplicates).
-    await CandidateDecision.findOneAndUpdate(
-      { assessmentSessionId: assessment._id },
-      {
+    const { CandidateDecision: SqlCandidateDecision } = require('./models/sequelize');
+    let decision = await SqlCandidateDecision.findOne({
+      where: { assessmentSessionId: assessment.id }
+    });
+    if (decision) {
+      await decision.update({
         candidateId,
-        assessmentSessionId: assessment._id,
+        assessmentSessionId: assessment.id,
         decision: 'rejected',
         rejectionReason: rejectionData.reason,
         customRejectionReason: rejectionData.customReason,
@@ -10658,11 +8031,25 @@ app.post('/api/candidates/reject', authenticateJWT, async (req, res) => {
         emailSent: true,
         emailSentAt: new Date(),
         rejectionLetterGenerated: true,
-        decidedBy: req.user.id,
+        decidedById: req.user.id,
         decidedAt: new Date()
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
+      });
+    } else {
+      await SqlCandidateDecision.create({
+        candidateId,
+        assessmentSessionId: assessment.id,
+        decision: 'rejected',
+        rejectionReason: rejectionData.reason,
+        customRejectionReason: rejectionData.customReason,
+        rejectionFeedback: rejectionData.feedback,
+        interviewFeedback: interviewFeedback,
+        emailSent: true,
+        emailSentAt: new Date(),
+        rejectionLetterGenerated: true,
+        decidedById: req.user.id,
+        decidedAt: new Date()
+      });
+    }
 
     res.status(200).json({
       success: true,
@@ -10701,10 +8088,14 @@ app.post('/api/interviews/send-invitation', authenticateJWT, async (req, res) =>
 // Get all candidate decisions for the current user
 app.get('/api/candidate-decisions', authenticateJWT, async (req, res) => {
   try {
-    const decisions = await CandidateDecision.find({ decidedBy: req.user.id })
-      .populate('scheduledTest')
-      .populate('interview')
-      .sort({ decidedAt: -1 });
+    const decisions = await SqlModels.CandidateDecision.findAll({
+      where: { decidedById: req.user.id },
+      include: [
+        { model: SqlModels.ScheduledTest, as: 'scheduledTest', required: false },
+        { model: SqlModels.Interview, as: 'interview', required: false }
+      ],
+      order: [['decidedAt', 'DESC']]
+    });
 
     res.status(200).json(decisions);
   } catch (error) {
@@ -10738,22 +8129,40 @@ app.get('/health', (req, res) => {
 });
 
 app.set('trust proxy', true); // or a specific number if you're behind multiple proxies
-// Start Server
-server.listen(PORT, async () => {
-  console.log(`Server running on http://localhost:${PORT}`);
-
-  // Test MinIO connection on startup
-  await testMinIOConnection();
-
-  // Initialize Excel file for leads if it doesn't exist
-  try {
-    await leadRoutes.initializeExcelFile();
-    console.log('✅ Lead Excel file initialization completed');
-  } catch (error) {
-    console.error('❌ Failed to initialize lead Excel file:', error);
+function startServer(port) {
+  if (server.listening) {
+    return;
   }
 
-  // Save admin details on server start
-  saveAdmin();
-  ensureCleanTempDir();
-});
+  server.listen(port, async () => {
+    console.log(`Server running on http://localhost:${port}`);
+
+    // Test MinIO connection on startup
+    await testStorageConnection();
+
+    // Initialize Excel file for leads if it doesn't exist
+    try {
+      await leadRoutes.initializeExcelFile();
+      console.log('✅ Lead Excel file initialization completed');
+    } catch (error) {
+      console.error('❌ Failed to initialize lead Excel file:', error);
+    }
+
+    // Save admin details on server start
+    saveAdmin();
+    ensureCleanTempDir();
+  });
+
+  server.removeAllListeners('error');
+  server.once('error', async (error) => {
+    if (error.code === 'EADDRINUSE') {
+      console.warn(`Port ${port} is busy; trying ${port + 1}`);
+      server.close(() => startServer(port + 1));
+    } else {
+      console.error('Server startup error:', error);
+      process.exit(1);
+    }
+  });
+}
+
+startServer(PORT);

@@ -1,19 +1,5 @@
-const mongoose = require('mongoose');
+const SqlModels = require('../models/sequelize');
 
-// Document Template Schema
-const documentTemplateSchema = new mongoose.Schema({
-  name: { type: String, required: true },
-  subject: { type: String, required: true },
-  content: { type: String, required: true },
-  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
-  isDefault: { type: Boolean, default: false },
-  createdAt: { type: Date, default: Date.now },
-  updatedAt: { type: Date, default: Date.now }
-});
-
-const DocumentTemplate = mongoose.model('DocumentTemplate', documentTemplateSchema);
-
-// Default templates
 const defaultTemplates = {
   standard: {
     name: 'Standard Template',
@@ -28,7 +14,6 @@ const defaultTemplates = {
           <div style="padding:22px; color:#111827;">
             <p style="margin:0 0 16px 0;">Dear <strong>{{candidateName}}</strong>,</p>
             <p style="margin:0 0 16px 0;">Congratulations on your selection! We are pleased to inform you that you have been selected for the position.</p>
-            
             <div style="background:#fffbeb; border:1px solid #fbbf24; border-radius:8px; padding:16px; margin:16px 0;">
               <div style="font-weight:700; color:#92400e; margin-bottom:8px; display:flex; align-items:center;">
                 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:8px;">
@@ -43,14 +28,12 @@ const defaultTemplates = {
                 {{documentList}}
               </ul>
             </div>
-            
             {{#if customMessage}}
               <div style="background:#f0f9ff; border:1px solid #7dd3fc; border-radius:8px; padding:16px; margin:16px 0;">
                 <div style="font-weight:700; color:#0369a1; margin-bottom:8px;">Message from HR:</div>
                 <p style="margin:0;">{{customMessage}}</p>
               </div>
             {{/if}}
-            
             <div style="background:#f0fdf4; border:1px solid #86efac; border-radius:8px; padding:16px; margin:16px 0;">
               <div style="font-weight:700; color:#166534; margin-bottom:8px; display:flex; align-items:center;">
                 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:8px;">
@@ -73,7 +56,6 @@ const defaultTemplates = {
                 If you have any questions, please contact our HR team at {{hrEmail}}
               </p>
             </div>
-            
             <p style="margin:16px 0 0 0;">We look forward to welcoming you to our team!</p>
             <p style="margin:16px 0 0 0;">Best regards,<br/><strong>HR Team</strong><br/>{{companyName}}</p>
           </div>
@@ -94,16 +76,13 @@ const defaultTemplates = {
           <div style="padding:22px; color:#000;">
             <p style="margin:0 0 16px 0;">Dear <strong>{{candidateName}}</strong>,</p>
             <p style="margin:0 0 16px 0;">We are pleased to inform you that you have been selected for the position at our organization.</p>
-            
             <p style="margin:0 0 16px 0;"><strong>Required Documentation:</strong></p>
             <ul style="margin:0 0 16px 20px;">
               {{documentList}}
             </ul>
-            
             {{#if customMessage}}
               <p style="margin:0 0 16px 0;"><strong>Additional Information:</strong><br/>{{customMessage}}</p>
             {{/if}}
-            
             <p style="margin:0 0 16px 0;">Please submit the above documents at your earliest convenience using the following link:</p>
             <div style="text-align:center; margin: 16px 0;">
               <a href="{{uploadLink}}" 
@@ -111,7 +90,6 @@ const defaultTemplates = {
                 Submit Documents
               </a>
             </div>
-            
             <p style="margin:16px 0 0 0;">Sincerely,<br/>{{companyName}}<br/>Human Resources Department</p>
           </div>
         </div>
@@ -131,28 +109,24 @@ const defaultTemplates = {
           <div style="padding:30px; color:#333;">
             <p style="margin:0 0 20px 0; font-size:18px;">Hi <strong>{{candidateName}}</strong>!</p>
             <p style="margin:0 0 20px 0; font-size:16px;">We're super excited to have you join us! 🎉 You've been selected for the {{position}} role, and we can't wait to work with you.</p>
-            
             <div style="background:#e3f2fd; border-radius:10px; padding:20px; margin:20px 0;">
               <h3 style="margin:0 0 15px 0; color:#1976d2; text-align:center;">📋 Just Need These Quick Docs</h3>
               <ul style="margin:0; padding-left:20px;">
                 {{documentList}}
               </ul>
             </div>
-            
             {{#if customMessage}}
               <div style="background:#fff3e0; border-radius:10px; padding:20px; margin:20px 0;">
                 <h3 style="margin:0 0 10px 0; color:#f57c00;">💬 Message from HR</h3>
                 <p style="margin:0;">{{customMessage}}</p>
               </div>
             {{/if}}
-            
             <div style="text-align:center; margin: 30px 0;">
               <a href="{{uploadLink}}" 
                  style="background:linear-gradient(135deg, #667eea 0%, #764ba2 100%); color:#fff; padding:15px 30px; border-radius:50px; text-decoration:none; font-weight:700; font-size:18px; display:inline-block; box-shadow:0 4px 15px rgba(0,0,0,0.2);">
                 📤 Upload Your Documents
               </a>
             </div>
-            
             <p style="margin:20px 0 0 0; font-size:14px; text-align:center; color:#666;">
               Having trouble? Reach out to us at {{hrEmail}}<br/>
               We're here to help! 😊
@@ -164,13 +138,10 @@ const defaultTemplates = {
   }
 };
 
-// Create default templates for a user if they don't exist
 async function initializeUserTemplates(userId) {
   try {
-    const existingTemplates = await DocumentTemplate.find({ userId });
-    
-    if (existingTemplates.length === 0) {
-      // Create default templates for the user
+    const existingCount = await SqlModels.OfferTemplate.count({ where: { userId } });
+    if (existingCount === 0) {
       const templatesToCreate = Object.entries(defaultTemplates).map(([key, template]) => ({
         name: template.name,
         subject: template.subject,
@@ -178,21 +149,20 @@ async function initializeUserTemplates(userId) {
         userId,
         isDefault: true
       }));
-      
-      await DocumentTemplate.insertMany(templatesToCreate);
+      await SqlModels.OfferTemplate.bulkCreate(templatesToCreate);
     }
   } catch (error) {
     console.error('Error initializing user templates:', error);
   }
 }
 
-// Get all templates for a user
 async function getUserTemplates(userId) {
   try {
-    // Initialize default templates if user has none
     await initializeUserTemplates(userId);
-    
-    const templates = await DocumentTemplate.find({ userId }).sort({ createdAt: -1 });
+    const templates = await SqlModels.OfferTemplate.findAll({
+      where: { userId },
+      order: [['createdAt', 'DESC']]
+    });
     return templates;
   } catch (error) {
     console.error('Error fetching user templates:', error);
@@ -200,10 +170,9 @@ async function getUserTemplates(userId) {
   }
 }
 
-// Get a specific template by ID
 async function getTemplateById(templateId, userId) {
   try {
-    const template = await DocumentTemplate.findOne({ _id: templateId, userId });
+    const template = await SqlModels.OfferTemplate.findOne({ where: { id: templateId, userId } });
     return template;
   } catch (error) {
     console.error('Error fetching template:', error);
@@ -211,15 +180,9 @@ async function getTemplateById(templateId, userId) {
   }
 }
 
-// Create a new template
 async function createTemplate(templateData, userId) {
   try {
-    const template = new DocumentTemplate({
-      ...templateData,
-      userId
-    });
-    
-    await template.save();
+    const template = await SqlModels.OfferTemplate.create({ ...templateData, userId });
     return template;
   } catch (error) {
     console.error('Error creating template:', error);
@@ -227,15 +190,12 @@ async function createTemplate(templateData, userId) {
   }
 }
 
-// Update a template
 async function updateTemplate(templateId, templateData, userId) {
   try {
-    const template = await DocumentTemplate.findOneAndUpdate(
-      { _id: templateId, userId },
-      { ...templateData, updatedAt: new Date() },
-      { new: true }
-    );
-    
+    const template = await SqlModels.OfferTemplate.findOne({ where: { id: templateId, userId } });
+    if (template) {
+      await template.update({ ...templateData, updatedAt: new Date() });
+    }
     return template;
   } catch (error) {
     console.error('Error updating template:', error);
@@ -243,10 +203,12 @@ async function updateTemplate(templateId, templateData, userId) {
   }
 }
 
-// Delete a template
 async function deleteTemplate(templateId, userId) {
   try {
-    const result = await DocumentTemplate.findOneAndDelete({ _id: templateId, userId });
+    const result = await SqlModels.OfferTemplate.findOne({ where: { id: templateId, userId } });
+    if (result) {
+      await result.destroy();
+    }
     return result;
   } catch (error) {
     console.error('Error deleting template:', error);
@@ -254,13 +216,11 @@ async function deleteTemplate(templateId, userId) {
   }
 }
 
-// Get default template by name
 function getDefaultTemplate(templateName = 'standard') {
   return defaultTemplates[templateName] || defaultTemplates.standard;
 }
 
 module.exports = {
-  DocumentTemplate,
   getUserTemplates,
   getTemplateById,
   createTemplate,

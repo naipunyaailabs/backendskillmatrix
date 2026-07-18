@@ -1,8 +1,7 @@
-const Letterhead = require('../models/Letterhead');
-const { S3Client, PutObjectCommand, DeleteObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
-const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const { Op } = require('sequelize');
+const { Letterhead } = require('../models/sequelize');
+const storageService = require('./storageService');
 const multer = require('multer');
-const path = require('path');
 
 /**
  * Letterhead Service
@@ -10,42 +9,6 @@ const path = require('path');
  */
 class LetterheadService {
   constructor() {
-    // Initialize S3 client only when needed, not during construction
-    this.bucketName = null;
-    this.s3Client = null;
-    this.upload = null;
-  }
-  
-  /**
-   * Initialize the S3 client with environment variables
-   * This ensures env vars are loaded before creating the client
-   */
-  initialize() {
-    if (this.s3Client) return; // Already initialized
-    
-    // Check if required environment variables are present
-    if (!process.env.MINIO_ENDPOINT) {
-      throw new Error('MINIO_ENDPOINT is not defined in environment variables');
-    }
-    
-    this.s3Client = new S3Client({
-      region: process.env.MINIO_REGION || process.env.AWS_REGION || 'auto',
-      endpoint: process.env.MINIO_SECURE === 'true' || process.env.MINIO_SECURE === 'True' 
-        ? `https://${process.env.MINIO_ENDPOINT.replace('https://', '').replace('http://', '')}` 
-        : `http://${process.env.MINIO_ENDPOINT.replace('https://', '').replace('http://', '')}`,
-      forcePathStyle: true,
-      credentials: process.env.MINIO_ACCESS_KEY && process.env.MINIO_SECRET_KEY ? {
-        accessKeyId: process.env.MINIO_ACCESS_KEY,
-        secretAccessKey: process.env.MINIO_SECRET_KEY,
-      } : (process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY ? {
-        accessKeyId: process.env.AWS_ACCESS_KEY_ID,
-        secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
-      } : undefined),
-    });
-    
-    this.bucketName = process.env.MINIO_BUCKET_NAME || process.env.AWS_S3_BUCKET || 'skillmatrix';
-    
-    // Configure multer for letterhead uploads
     this.upload = multer({
       storage: multer.memoryStorage(),
       limits: {
@@ -63,20 +26,17 @@ class LetterheadService {
   }
 
   /**
-   * Upload letterhead to S3 and save metadata to database
+   * Upload letterhead to Blob storage and save metadata to database
    * @param {Object} file - Multer file object
    * @param {string} companyId - Company ID
    * @returns {Promise<Object>} - Letterhead document
    */
   async uploadLetterhead(file, companyId) {
     try {
-      // Initialize S3 client if not already done
-      this.initialize();
-      
-      console.log('📤 [LETTERHEAD] Uploading letterhead:', { 
-        originalName: file.originalname, 
-        size: file.size, 
-        companyId 
+      console.log('📤 [LETTERHEAD] Uploading letterhead:', {
+        originalName: file.originalname,
+        size: file.size,
+        companyId
       });
 
       // Validate inputs
@@ -109,36 +69,21 @@ class LetterheadService {
         throw new Error('File is not a valid PDF');
       }
 
-      // Generate S3 key following the required structure:
-      // skillmatrix/letterheads/{company_id}/letterhead.pdf
+      // Generate object key: letterheads/{company_id}/letterhead_{timestamp}_{name}.pdf
       const timestamp = Date.now();
       const fileName = `letterhead_${timestamp}_${file.originalname.replace(/\s+/g, '_')}`;
       const s3Key = `letterheads/${companyId}/${fileName}`;
 
-      // Upload to S3
-      const uploadParams = {
-        Bucket: this.bucketName,
-        Key: s3Key,
-        Body: file.buffer,
-        ContentType: file.mimetype,
-        Metadata: {
-          companyId: companyId,
-          originalName: file.originalname,
-          uploadedAt: new Date().toISOString()
-        }
-      };
-
-      const command = new PutObjectCommand(uploadParams);
-      await this.s3Client.send(command);
+      await storageService.upload(s3Key, file.buffer, file.mimetype);
 
       // Deactivate any existing letterhead for this company
-      await Letterhead.updateMany(
-        { companyId: companyId, isActive: true },
-        { isActive: false }
+      await Letterhead.update(
+        { isActive: false },
+        { where: { companyId: companyId, isActive: true } }
       );
 
       // Save letterhead metadata to database
-      const letterhead = new Letterhead({
+      const letterhead = await Letterhead.create({
         companyId,
         fileName,
         originalName: file.originalname,
@@ -146,16 +91,14 @@ class LetterheadService {
         fileSize: file.size
       });
 
-      await letterhead.save();
-
-      console.log('✅ [LETTERHEAD] Letterhead uploaded successfully:', { 
-        letterheadId: letterhead._id,
-        s3Key 
+      console.log('✅ [LETTERHEAD] Letterhead uploaded successfully:', {
+        letterheadId: letterhead.id,
+        s3Key
       });
 
       return {
-        ...letterhead.toObject(),
-        id: letterhead._id
+        ...letterhead.get({ plain: true }),
+        id: letterhead.id
       };
     } catch (error) {
       console.error('❌ [LETTERHEAD] Error uploading letterhead:', error);
@@ -170,19 +113,19 @@ class LetterheadService {
    */
   async getActiveLetterhead(companyId) {
     try {
-      // Initialize S3 client if not already done
-      this.initialize();
-      
       console.log('🔍 [LETTERHEAD] Looking for active letterhead for company:', companyId);
-      
+
       const letterhead = await Letterhead.findOne({
-        companyId,
-        isActive: true
-      }).sort({ uploadedAt: -1 });
-      
-      console.log('📊 [LETTERHEAD] Letterhead lookup result:', { 
+        where: {
+          companyId,
+          isActive: true
+        },
+        order: [['uploadedAt', 'DESC']]
+      });
+
+      console.log('📊 [LETTERHEAD] Letterhead lookup result:', {
         found: !!letterhead,
-        letterheadId: letterhead?._id,
+        letterheadId: letterhead?.id,
         s3Key: letterhead?.s3Key,
         companyId: letterhead?.companyId
       });
@@ -196,23 +139,12 @@ class LetterheadService {
 
   /**
    * Generate signed URL for letterhead preview
-   * @param {string} s3Key - S3 key of the letterhead
+   * @param {string} s3Key - Object key of the letterhead
    * @returns {Promise<string>} - Signed URL
    */
   async generatePreviewUrl(s3Key) {
     try {
-      // Initialize S3 client if not already done
-      this.initialize();
-      
-      const command = new GetObjectCommand({
-        Bucket: this.bucketName,
-        Key: s3Key,
-        ResponseContentDisposition: 'inline',
-        ResponseContentType: 'application/pdf'
-      });
-
-      const signedUrl = await getSignedUrl(this.s3Client, command, { expiresIn: 3600 });
-      return signedUrl;
+      return await storageService.getSignedViewUrl(s3Key, undefined, 'application/pdf', 3600);
     } catch (error) {
       console.error('❌ [LETTERHEAD] Error generating preview URL:', error);
       throw new Error(`Failed to generate preview URL: ${error.message}`);
@@ -224,9 +156,6 @@ class LetterheadService {
    * @returns {Function} - Multer upload middleware
    */
   getUploadMiddleware() {
-    // Initialize S3 client if not already done
-    this.initialize();
-    
     return this.upload.single('letterhead');
   }
 
@@ -238,50 +167,47 @@ class LetterheadService {
    */
   async cleanupOldLetterheads(companyId, daysOld = 30) {
     try {
-      // Initialize S3 client if not already done
-      this.initialize();
-      
       console.log(`🧹 [LETTERHEAD] Cleaning up letterheads older than ${daysOld} days for company:`, companyId);
-      
+
       const cutoffDate = new Date(Date.now() - daysOld * 24 * 60 * 60 * 1000);
-      
+
       // Find old letterheads
-      const oldLetterheads = await Letterhead.find({
-        companyId: companyId,
-        uploadedAt: { $lt: cutoffDate }
+      const oldLetterheads = await Letterhead.findAll({
+        where: {
+          companyId: companyId,
+          uploadedAt: { [Op.lt]: cutoffDate }
+        }
       });
-      
+
       if (oldLetterheads.length === 0) {
         console.log('🧹 [LETTERHEAD] No old letterheads to clean up');
         return { deleted: 0 };
       }
-      
-      // Delete from S3
+
+      // Delete from Blob storage
       for (const letterhead of oldLetterheads) {
         try {
-          const command = new DeleteObjectCommand({
-            Bucket: this.bucketName,
-            Key: letterhead.s3Key
-          });
-          await this.s3Client.send(command);
-          console.log('🗑️ [LETTERHEAD] Deleted letterhead from S3:', letterhead.s3Key);
-        } catch (s3Error) {
-          console.error('❌ [LETTERHEAD] Error deleting letterhead from S3:', s3Error);
+          await storageService.delete(letterhead.s3Key);
+          console.log('🗑️ [LETTERHEAD] Deleted letterhead from Blob storage:', letterhead.s3Key);
+        } catch (blobError) {
+          console.error('❌ [LETTERHEAD] Error deleting letterhead from Blob storage:', blobError);
         }
       }
-      
+
       // Delete from database
-      const result = await Letterhead.deleteMany({
-        companyId: companyId,
-        uploadedAt: { $lt: cutoffDate }
+      const result = await Letterhead.destroy({
+        where: {
+          companyId: companyId,
+          uploadedAt: { [Op.lt]: cutoffDate }
+        }
       });
-      
-      console.log('✅ [LETTERHEAD] Cleanup completed:', { 
-        deleted: result.deletedCount,
-        cutoffDate 
+
+      console.log('✅ [LETTERHEAD] Cleanup completed:', {
+        deleted: result,
+        cutoffDate
       });
-      
-      return { deleted: result.deletedCount };
+
+      return { deleted: result };
     } catch (error) {
       console.error('❌ [LETTERHEAD] Error cleaning up old letterheads:', error);
       throw new Error(`Failed to cleanup old letterheads: ${error.message}`);

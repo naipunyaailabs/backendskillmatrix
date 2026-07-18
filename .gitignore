@@ -17,7 +17,12 @@ uploads/
 
 # Optional npm cache directory
 .npm
- 
 
-has context menu
-ThanksHelloLet me check
+# Local Azurite blob emulator data
+.data/
+
+# Downloaded OCR model (fetched at runtime by services/ocrService.js)
+eng.traineddata
+
+# Stray Windows redirect artifact
+nul

@@ -1,31 +1,26 @@
 version: '3.8'
 
 services:
-  backend:
-    build:
-      context: .
-      dockerfile: Dockerfile.nocanvas
+  mongodb:
+    image: mongo:7
+    container_name: skillmatrix-mongo
     ports:
-      - "5000:5000"
-    environment:
-      - NODE_ENV=production
-      - PORT=5000
-      # Add your environment variables here
-      # - MONGO_URI=your_mongodb_connection_string
-      # - JWT_SECRET=your_jwt_secret
-      # - SMTP_HOST=your_smtp_host
-      # - SMTP_PORT=your_smtp_port
-      # - SMTP_USER=your_smtp_user
-      # - SMTP_PASS=your_smtp_password
-    env_file:
-      - .env
-    restart: unless-stopped
-    networks:
-      - skillmatrix-network
+      - "27017:27017"
     volumes:
-      - ./logs:/usr/src/app/logs
-      - ./uploads:/usr/src/app/uploads
+      - mongo-data:/data/db
+    restart: unless-stopped
 
-networks:
-  skillmatrix-network:
-    driver: bridge
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:latest
+    container_name: skillmatrix-azurite
+    ports:
+      - "10000:10000"   # Blob
+      - "10001:10001"   # Queue
+      - "10002:10002"   # Table
+    volumes:
+      - azurite-data:/data
+    restart: unless-stopped
+
+volumes:
+  mongo-data:
+  azurite-data:

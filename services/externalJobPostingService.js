@@ -1,12 +1,147 @@
 const axios = require('axios');
 const FormData = require('form-data');
 const nodemailer = require('nodemailer');
-const mongoose = require('mongoose');
+const SqlModels = require('../models/sequelize');
 const { v4: uuidv4 } = require('uuid');
 const path = require('path');
 
 // Import the uploadToS3 function from the interviewService
 const { uploadToS3 } = require('./interviewService');
+
+const EXTERNAL_CHANNELS = ['naukri', 'linkedin', 'indeed'];
+
+function normalizeChannelName(channel) {
+  return String(channel || '').toLowerCase();
+}
+
+function buildChannelReference(channel, payload) {
+  const prefix = String(channel || 'EXT').slice(0, 3).toUpperCase();
+  const slug = String(payload?.title || 'job')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}-${slug}`.toUpperCase();
+}
+
+function buildChannelUrl(channel, reference) {
+  const ref = String(reference || '').toLowerCase();
+  switch (channel) {
+    case 'naukri':
+      return `https://www.naukri.com/job-listings-${ref}`;
+    case 'linkedin':
+      return `https://www.linkedin.com/jobs/view/${ref}`;
+    case 'indeed':
+      return `https://in.indeed.com/viewjob?jk=${ref}`;
+    default:
+      return '';
+  }
+}
+
+function buildExternalPostingPlan(payload = {}, defaults = {}) {
+  const channels = Array.isArray(payload?.channels) ? payload.channels : EXTERNAL_CHANNELS;
+  return channels
+    .filter(Boolean)
+    .map((channel) => {
+      const name = normalizeChannelName(channel);
+      if (!EXTERNAL_CHANNELS.includes(name)) return null;
+      return {
+        name,
+        status: 'pending',
+        reference: '',
+        url: '',
+        simulated: true,
+        postedAt: null,
+        error: '',
+        payload: {
+          title: payload?.title || defaults?.title || 'Untitled Position',
+          companyName: payload?.companyName || defaults?.companyName || '',
+          location: payload?.location || defaults?.location || '',
+          experience: payload?.experience || defaults?.experience || '',
+          jobType: payload?.jobType || defaults?.jobType || 'Full-Time',
+          department: payload?.department || defaults?.department || '',
+          skillsRequired: payload?.skillsRequired || defaults?.skillsRequired || [],
+          salaryRange: payload?.salaryRange || defaults?.salaryRange || 'Negotiable',
+          descriptionText: payload?.descriptionText || defaults?.descriptionText || '',
+        },
+      };
+    })
+    .filter(Boolean);
+}
+
+function applyChannelPostingResult(step, result = {}) {
+  return {
+    ...step,
+    status: result?.status || 'failed',
+    reference: result?.reference || step.reference || '',
+    url: result?.url || step.url || '',
+    simulated: result?.simulated ?? step.simulated ?? true,
+    postedAt: result?.postedAt || step.postedAt || new Date(),
+    error: result?.error || '',
+  };
+}
+
+async function postToExternalChannel(channel, payload = {}) {
+  const name = normalizeChannelName(channel);
+  const reference = buildChannelReference(name, payload);
+  const url = buildChannelUrl(name, reference);
+  const liveEndpoint = process.env[`JOB_BOARD_${name.toUpperCase()}_API_URL`];
+  const apiKey = process.env[`JOB_BOARD_${name.toUpperCase()}_API_KEY`];
+
+  if (liveEndpoint) {
+    try {
+      const response = await axios.post(
+        liveEndpoint,
+        {
+          channel: name,
+          job: payload,
+          reference,
+        },
+        {
+          headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
+          timeout: 30000,
+        }
+      );
+
+      const isSuccess = response?.data?.success !== false;
+      return {
+        status: isSuccess ? 'posted' : 'failed',
+        reference: response?.data?.reference || reference,
+        url: response?.data?.url || url,
+        simulated: false,
+        postedAt: new Date(),
+        error: isSuccess ? '' : (response?.data?.error || 'Posting failed'),
+      };
+    } catch (error) {
+      return {
+        status: 'failed',
+        reference,
+        url,
+        simulated: false,
+        postedAt: new Date(),
+        error: error?.response?.data?.error || error?.message || 'Posting failed',
+      };
+    }
+  }
+
+  return {
+    status: 'posted',
+    reference,
+    url,
+    simulated: true,
+    postedAt: new Date(),
+    error: '',
+  };
+}
+
+async function postExternalChannels(channels = [], payload = {}) {
+  const plan = buildExternalPostingPlan({ channels, ...payload }, payload);
+  const results = [];
+  for (const step of plan) {
+    const result = await postToExternalChannel(step.name, step.payload);
+    results.push(applyChannelPostingResult(step, result));
+  }
+  return results;
+}
 
 /**
  * Service to handle automatic job posting to external system
@@ -205,11 +340,8 @@ async function validateJobPoster(userEmail) {
   try {
     console.log(`🔍 Validating if user ${userEmail} exists as job poster...`);
     
-    // Access models from mongoose (they're already defined in server.js)
-    const JobPoster = mongoose.model('JobPoster');
-    
     // Check if the user exists in the job poster collection
-    const jobPoster = await JobPoster.findOne({ email: userEmail });
+    const jobPoster = await SqlModels.JobPoster.findOne({ where: { email: userEmail } });
     
     if (jobPoster) {
       console.log(`✅ User ${userEmail} is a valid job poster`);
@@ -229,16 +361,13 @@ async function createExternalJobPost(jobDetails, jobPoster, jobDescriptionBuffer
   try {
     console.log('📤 Creating job post in external system...');
     
-    // Access models from mongoose (they're already defined in server.js)
-    const JobPost = mongoose.model('JobPost');
-    
     // Upload job description file to S3 if provided
     let s3Key = '';
     if (jobDescriptionBuffer && filename) {
       try {
         const safeTitle = (jobDetails.title || 'Untitled').replace(/\s+/g, '_');
         const fileName = `JD_${safeTitle}_${Date.now()}_${uuidv4()}${path.extname(filename)}`;
-        const folderPrefix = process.env.MINIO_JD_FOLDER || 'jobposting-jd-files';
+        const folderPrefix = process.env.JD_FOLDER || 'jobposting-jd-files';
         const key = `${folderPrefix}/${fileName}`;
         const result = await uploadToS3(jobDescriptionBuffer, key, 'application/pdf'); // Assuming PDF, but could be dynamic
         s3Key = result?.Key || key;
@@ -261,15 +390,14 @@ async function createExternalJobPost(jobDetails, jobPoster, jobDescriptionBuffer
       salaryRange: jobDetails.salary || 'Negotiable',
       descriptionText: jobDetails.description || '',
       jobDescriptionFile: s3Key, // Add the S3 key for the job description file
-      postedBy: jobPoster._id
+      postedById: jobPoster.id
     };
 
     // Create job post in our system first
-    const jobPost = new JobPost(jobPostData);
-    await jobPost.save();
+    const jobPost = await SqlModels.JobPost.create(jobPostData);
     
     // Generate public URL for the job post
-    const publicId = jobPost._id.toString();
+    const publicId = jobPost.id;
     jobPost.publicId = publicId;
     await jobPost.save();
     
@@ -348,8 +476,7 @@ async function handleAutomaticJobPosting(jobDescriptionBuffer, filename, userEma
     // filled (the JD often omits company/location/experience entirely).
     let hrCompany = '';
     try {
-      const User = mongoose.model('User');
-      const hr = await User.findOne({ email: userEmail });
+      const hr = await SqlModels.User.findOne({ where: { email: userEmail } });
       hrCompany = hr?.companyName || '';
     } catch (e) {
       console.warn('⚠️  Could not load HR company name:', e.message);
@@ -364,7 +491,7 @@ async function handleAutomaticJobPosting(jobDescriptionBuffer, filename, userEma
     const result = await createExternalJobPost(jobDetails, validation.jobPoster, jobDescriptionBuffer, filename);
     
     // Step 4: Send notification email to HR with job details and public URL
-    await sendHRNotificationEmail(userEmail, jobDetails, result.publicUrl, result.jobPost._id);
+    await sendHRNotificationEmail(userEmail, jobDetails, result.publicUrl, result.jobPost.id);
     
     console.log('🎉 Automatic job posting process completed successfully');
     return {
@@ -389,5 +516,9 @@ module.exports = {
   validateJobPoster,
   createExternalJobPost,
   sendHRNotificationEmail,
-  sendRegistrationGuidanceEmail
+  sendRegistrationGuidanceEmail,
+  buildExternalPostingPlan,
+  applyChannelPostingResult,
+  postToExternalChannel,
+  postExternalChannels,
 };
