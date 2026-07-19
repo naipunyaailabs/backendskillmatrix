@@ -336,7 +336,7 @@ async function generateAssessmentReport(sessionId, userId) {
 
     doc.fontSize(12).fillColor('#475569')
       .text(`MCQ Score: ${testResult.score.toFixed(2)}/100`, 60, chartY + 280)
-      .text(`Audio Score: ${testResult.audioScore.toFixed(2)}/100`, 60)
+      .text(`Audio Score (simulated): ${testResult.audioScore.toFixed(2)}/100`, 60)
       .text(`Text Score: ${testResult.textScore?.toFixed(2) || 'N/A'}/100`, 60)
       .text(`Video Score: ${testResult.videoScore.toFixed(2)}/100`, 60)
       .text(`Combined Score: ${testResult.combinedScore.toFixed(2)}/100`, 60);
@@ -390,7 +390,7 @@ async function generateAssessmentReport(sessionId, userId) {
           width: doc.page.width - 160,
           lineBreak: true,
         })
-        .text(`Audio Score: ${Number(audioScore).toFixed(2)}/100`, boxStartX + 20)
+        .text(`Audio Score (simulated): ${Number(audioScore).toFixed(2)}/100`, boxStartX + 20)
         .text(`Text Evaluation Score: ${Number(textScore).toFixed(2)}/100`, boxStartX + 20);
 
       if (metrics) {

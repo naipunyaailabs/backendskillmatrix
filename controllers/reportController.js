@@ -159,7 +159,7 @@ async function generateAssessmentReport(sessionId, userId) {
   }
   doc.fontSize(12).fillColor('#475569')
     .text(`MCQ Score: ${testResult.score.toFixed(2)}/100`, 60, 380)
-    .text(`Audio Score: ${(testResult.audioScore || 0).toFixed(2)}/100`, 60)
+    .text(`Audio Score (simulated): ${(testResult.audioScore || 0).toFixed(2)}/100`, 60)
     .text(`Text Score: ${(testResult.textScore || 0).toFixed(2)}/100`, 60)
     .text(`Video Score: ${(testResult.videoScore || 0).toFixed(2)}/100`, 60)
     .text(`Combined Score: ${(testResult.combinedScore || 0).toFixed(2)}/100`, 60);
@@ -191,7 +191,7 @@ async function generateAssessmentReport(sessionId, userId) {
       .text(`Q${i + 1}: ${answer.question}`, 80, doc.y + 10, { width: doc.page.width - 160 });
     doc.fontSize(10).font('Helvetica').fillColor('#64748b')
       .text(`Answer: ${answer.answer || 'No answer provided'}`, 100, doc.y, { width: doc.page.width - 160 })
-      .text(`Audio Score: ${Number(audioScore).toFixed(2)}/100`, 100)
+      .text(`Audio Score (simulated): ${Number(audioScore).toFixed(2)}/100`, 100)
       .text(`Text Score: ${Number(textScore).toFixed(2)}/100`, 100);
     doc.moveDown(2);
   });
