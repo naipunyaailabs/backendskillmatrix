@@ -1,4 +1,5 @@
 const { v4: uuidv4 } = require('uuid');
+const { Op } = require('sequelize');
 const { ScheduledTest, AssessmentSession, Resume, JobDescription, TestResult, VoiceAnswer, Recording } = require('../models/sequelize');
 const { calculateHash } = require('../utils/hash');
 const { uploadToS3, storageService } = require('../utils/storage');
@@ -178,12 +179,22 @@ async function sendScheduledTestConfirmationEmail(scheduledTest) {
 
 exports.list = async (req, res, next) => {
   try {
-    const { status, page = 1, limit = 10 } = req.query;
+    const { status, page = 1, limit = 10, search } = req.query;
     const limitNum = parseInt(limit);
     const pageNum = parseInt(page);
     const skip = (pageNum - 1) * limitNum;
     let query = { userId: req.user.id };
     if (status) query.status = status;
+
+    // This list is paginated server-side, so search has to happen here - the
+    // client only ever holds one page and cannot filter to rows it never got.
+    const term = (search || '').trim();
+    if (term) {
+      query[Op.or] = [
+        { candidateName: { [Op.like]: `%${term}%` } },
+        { candidateEmail: { [Op.like]: `%${term}%` } },
+      ];
+    }
 
     const scheduledTests = await ScheduledTest.findAll({
       where: query,

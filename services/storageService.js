@@ -40,6 +40,12 @@ if (CONNECTION_STRING) {
 
 const containerClient = blobServiceClient.getContainerClient(CONTAINER_NAME);
 
+// Azurite serves over plain HTTP; real Azure Storage is always HTTPS. Detect the
+// emulator from the endpoint scheme rather than from "was a connection string
+// used", because a real account can also be configured with a connection string
+// and must still get HTTPS-only signed URLs.
+const isEmulator = blobServiceClient.url.startsWith('http://');
+
 // Local dev only: Azurite's write endpoint is a Docker-internal hostname
 // (e.g. "azurite:10000") that a browser outside the compose network can't
 // resolve - the exact same problem MinIO's MINIO_PUBLIC_ENDPOINT solved.
@@ -103,10 +109,9 @@ async function buildSasUrl(key, { disposition, contentType, expiresInSeconds }) 
     permissions: BlobSASPermissions.parse('r'),
     startsOn,
     expiresOn,
-    // Azurite (local dev) serves over plain HTTP; real Azure Storage requires
-    // HTTPS. Restricting the SAS to HTTPS-only against an HTTP emulator would
-    // make every signed URL fail locally.
-    protocol: usingConnectionString ? SASProtocol.HttpsAndHttp : SASProtocol.Https,
+    // Restricting the SAS to HTTPS-only against an HTTP emulator would make
+    // every signed URL fail locally, so only the emulator gets the relaxation.
+    protocol: isEmulator ? SASProtocol.HttpsAndHttp : SASProtocol.Https,
     contentDisposition: disposition,
     contentType,
     cacheControl: 'no-cache',

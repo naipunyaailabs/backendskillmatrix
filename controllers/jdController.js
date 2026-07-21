@@ -3,7 +3,14 @@ const FormData = require('form-data');
 const crypto = require('crypto');
 const PDFDocument = require('pdfkit');
 const { v4: uuidv4 } = require('uuid');
-const { User, JobDescription } = require('../models/sequelize');
+const {
+  User,
+  JobDescription,
+  ApiResponse,
+  JobPosting,
+  AssessmentSession,
+  ScheduledTest,
+} = require('../models/sequelize');
 const { calculateHash } = require('../utils/hash');
 const { uploadToS3, storageService } = require('../utils/storage');
 const { parseJdMeta } = require('../utils/jdMeta');
@@ -13,9 +20,10 @@ exports.list = async (req, res, next) => {
     const jds = await JobDescription.findAll({
       where: { userId: req.user.id },
       order: [['uploadedAt', 'DESC']],
-      attributes: ['title', 'filename', 'uploadedAt'],
+      attributes: ['id', 'title', 'filename', 'uploadedAt'],
     });
-    res.status(200).json(jds);
+    // Expose `_id` alongside `id` — the frontend still keys off the legacy Mongo field.
+    res.status(200).json(jds.map((jd) => ({ ...jd.toJSON(), _id: jd.id })));
   } catch (error) {
     console.error('Error fetching JDs:', error);
     res.status(500).json({ error: 'Failed to fetch job descriptions' });
@@ -39,10 +47,35 @@ exports.getContent = async (req, res, next) => {
     const jd = await JobDescription.findByPk(req.params.id);
     if (!jd) return res.status(404).json({ error: 'Job description not found' });
 
-    const url = await storageService.getSignedViewUrl(jd.s3Key);
-    const response = await axios.get(url, { responseType: 'arraybuffer' });
-    res.status(200).send(response.data);
+    // Stream straight out of storage. getSignedViewUrl() rewrites the host to
+    // AZURE_STORAGE_PUBLIC_BLOB_ENDPOINT so the *browser* can reach it - that
+    // host is not resolvable from inside this container, so fetching the signed
+    // URL server-side dies with ECONNREFUSED.
+    const { stream, contentLength, contentType } = await storageService.getReadStream(jd.s3Key);
+    console.log(`[JD content] ${jd.id} -> streaming ${contentLength} bytes (${jd.s3Key})`);
+
+    res.setHeader('Content-Type', contentType || 'application/pdf');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+
+    let sent = 0;
+    stream.on('data', (chunk) => { sent += chunk.length; });
+    stream.on('end', () => console.log(`[JD content] ${jd.id} -> sent ${sent}/${contentLength} bytes`));
+    res.on('close', () => {
+      if (!res.writableEnded) console.warn(`[JD content] ${jd.id} -> client aborted after ${sent} bytes`);
+    });
+
+    stream.on('error', (err) => {
+      console.error('Error streaming JD content:', err);
+      if (!res.headersSent) res.status(500).json({ error: 'Failed to fetch JD content' });
+      else res.destroy(err);
+    });
+
+    stream.pipe(res);
   } catch (error) {
+    if (error.code === 'BlobNotFound' || error.statusCode === 404) {
+      console.error('JD blob missing from storage:', req.params.id);
+      return res.status(404).json({ error: 'Job description file is missing from storage' });
+    }
     console.error('Error fetching JD content:', error);
     res.status(500).json({ error: 'Failed to fetch JD content' });
   }
@@ -88,6 +121,30 @@ exports.remove = async (req, res, next) => {
   try {
     const jd = await JobDescription.findByPk(req.params.id);
     if (!jd) return res.status(404).json({ error: 'Job description not found' });
+
+    // Every FK pointing at JobDescriptions is NO_ACTION, so destroying a JD that
+    // still has evaluations, postings, sessions or scheduled tests attached
+    // raises a constraint violation. Check first and say what is blocking it,
+    // rather than surfacing an opaque 500.
+    const [evaluations, postings, sessions, scheduledTests] = await Promise.all([
+      ApiResponse.count({ where: { jobDescriptionId: jd.id } }),
+      JobPosting.count({ where: { jobDescriptionId: jd.id } }),
+      AssessmentSession.count({ where: { jobDescriptionId: jd.id } }),
+      ScheduledTest.count({ where: { jobDescriptionId: jd.id } }),
+    ]);
+
+    const blockers = { evaluations, postings, sessions, scheduledTests };
+    const total = evaluations + postings + sessions + scheduledTests;
+    if (total > 0) {
+      const parts = Object.entries(blockers)
+        .filter(([, n]) => n > 0)
+        .map(([name, n]) => `${n} ${name}`);
+      return res.status(409).json({
+        error: `Cannot delete this job description: ${parts.join(', ')} still reference it.`,
+        blockers,
+      });
+    }
+
     await jd.destroy();
     res.status(200).json({ success: true });
   } catch (error) {
@@ -125,13 +182,31 @@ exports.upload = async (req, res, next) => {
   }
 };
 
+// Uses OpenRouter when a key is present, otherwise falls back to Groq. Both
+// speak the OpenAI chat-completions shape, so only the URL, key and model differ.
 async function groqChat(system, user, { temperature = 0.5, max_tokens = 1800 } = {}) {
-  const GROQ_API_KEY = process.env.GROQ_API_KEY;
-  const GROQ_MODEL = process.env.GROQ_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct';
+  const useOpenRouter = !!process.env.OPENROUTER_API_KEY;
+  const apiKey = useOpenRouter ? process.env.OPENROUTER_API_KEY : process.env.GROQ_API_KEY;
+  const url = useOpenRouter
+    ? `${process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1'}/chat/completions`
+    : 'https://api.groq.com/openai/v1/chat/completions';
+  const model = useOpenRouter
+    ? (process.env.OPENROUTER_MODEL || 'openai/gpt-oss-120b')
+    : (process.env.GROQ_MODEL || 'openai/gpt-oss-120b');
+
   const resp = await axios.post(
-    'https://api.groq.com/openai/v1/chat/completions',
-    { model: GROQ_MODEL, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], temperature, max_tokens },
-    { headers: { Authorization: `Bearer ${GROQ_API_KEY}`, 'Content-Type': 'application/json' }, timeout: 60000 }
+    url,
+    { model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], temperature, max_tokens },
+    {
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        ...(useOpenRouter
+          ? { 'HTTP-Referer': process.env.OPENROUTER_SITE_URL || 'https://skillmatrix.local', 'X-Title': 'SkillMatrix' }
+          : {}),
+      },
+      timeout: 60000,
+    }
   );
   return resp.data?.choices?.[0]?.message?.content || '';
 }
@@ -226,8 +301,9 @@ function buildJdPdf(title, jdText) {
 
 exports.generateJD = async (req, res, next) => {
   try {
-    const GROQ_API_KEY = process.env.GROQ_API_KEY;
-    if (!GROQ_API_KEY) return res.status(500).json({ success: false, error: 'AI not configured (GROQ_API_KEY missing)' });
+    if (!process.env.OPENROUTER_API_KEY && !process.env.GROQ_API_KEY) {
+      return res.status(500).json({ success: false, error: 'AI not configured (set OPENROUTER_API_KEY or GROQ_API_KEY)' });
+    }
 
     const { roleType, jobFunction, company, location, experience, employmentType, skills, extra } = req.body;
     if (!roleType || !roleType.trim()) return res.status(400).json({ success: false, error: 'Role / title is required' });

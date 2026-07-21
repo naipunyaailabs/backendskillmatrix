@@ -1,10 +1,11 @@
 const { User } = require('../models/sequelize');
 const { transporter } = require('../utils/email');
+const { toUserView, toUserViews } = require('../utils/userView');
 
 exports.listUsers = async (req, res, next) => {
   try {
     const users = await User.findAll({ attributes: { exclude: ['password'] } });
-    res.status(200).json({ users });
+    res.status(200).json({ users: toUserViews(users) });
   } catch (error) {
     console.error('Admin list users error:', error);
     res.status(500).json({ message: 'Server error.' });
@@ -30,7 +31,12 @@ exports.dashboard = async (req, res, next) => {
       adminUsers: users.filter(u => u.isAdmin).length
     };
 
-    res.status(200).json({ success: true, users, pendingUsers, stats });
+    res.status(200).json({
+      success: true,
+      users: toUserViews(users),
+      pendingUsers: toUserViews(pendingUsers),
+      stats,
+    });
   } catch (error) {
     console.error('Admin dashboard error:', error);
     res.status(500).json({ success: false, message: 'Failed to load admin dashboard data' });
@@ -47,7 +53,7 @@ exports.pendingUsers = async (req, res, next) => {
       },
       attributes: { exclude: ['password'] }
     });
-    res.status(200).json(users);
+    res.status(200).json(toUserViews(users));
   } catch (error) {
     console.error('Pending users error:', error);
     res.status(500).json({ message: 'Failed to fetch pending users.' });
@@ -96,7 +102,7 @@ exports.getUserById = async (req, res, next) => {
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
-    res.status(200).json({ success: true, user });
+    res.status(200).json({ success: true, user: toUserView(user) });
   } catch (error) {
     console.error('Get user error:', error);
     res.status(500).json({ success: false, message: 'Failed to get user' });
@@ -121,7 +127,7 @@ exports.updateUser = async (req, res, next) => {
     if (trialEnd) user.subscriptionExpiresAt = trialEnd;
 
     await user.save();
-    res.status(200).json({ message: 'User updated successfully.', user });
+    res.status(200).json({ message: 'User updated successfully.', user: toUserView(user) });
   } catch (error) {
     console.error('Update user error:', error);
     res.status(500).json({ message: 'Server error.' });
@@ -155,7 +161,7 @@ exports.extendTrial = async (req, res, next) => {
     user.subscriptionExpiresAt = newExpiry;
 
     await user.save();
-    res.status(200).json({ message: 'Trial extended successfully.', user });
+    res.status(200).json({ message: 'Trial extended successfully.', user: toUserView(user) });
   } catch (error) {
     console.error('Extend trial error:', error);
     res.status(500).json({ message: 'Server error.' });
@@ -201,7 +207,7 @@ exports.updateSubscription = async (req, res, next) => {
     await User.update(updateData, { where: { id: userId } });
     const user = await User.findByPk(userId, { attributes: { exclude: ['password'] } });
 
-    res.status(200).json({ success: true, user });
+    res.status(200).json({ success: true, user: toUserView(user) });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Failed to update subscription', error: error.message });
   }

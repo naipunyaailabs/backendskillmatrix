@@ -1,7 +1,7 @@
 const axios = require('axios');
 const FormData = require('form-data');
 const { Op } = require('sequelize');
-const { Resume, JobDescription, ApiResponse, AssessmentSession, TestResult, ScheduledTest, User } = require('../models/sequelize');
+const { Resume, JobDescription, ApiResponse, AssessmentSession, TestResult, ScheduledTest } = require('../models/sequelize');
 const { calculateHash } = require('../utils/hash');
 const { storageService } = require('../utils/storage');
 const { handleAutomaticJobPosting, postExternalChannels } = require('../services/externalJobPostingService');
@@ -37,6 +37,9 @@ exports.submit = async (req, res, next) => {
         jobDescDoc = await JobDescription.create({ title: jobDescription.originalname, s3Key: jdKey, filename: jobDescription.originalname, hash: jdHash, userId: req.user.id });
       }
 
+      // Resolve/store every resume first, and filter out ones already matched
+      // against this JD, so the matching service only sees genuinely new work.
+      const pending = [];
       for (const resume of files.resumes) {
         const resumeHash = calculateHash(resume.buffer);
         let resumeDoc = await Resume.findOne({ where: { hash: resumeHash } });
@@ -53,48 +56,74 @@ exports.submit = async (req, res, next) => {
           continue;
         }
 
-        const postMatch = async (resumeBuf, resumeName) => {
-          const fd = new FormData();
-          fd.append('resumes', resumeBuf, resumeName);
-          fd.append('job_description', jobDescription.buffer, jobDescription.originalname);
-          const r = await axios.post(process.env.RESUME_JD_MATCHING, fd, { headers: fd.getHeaders(), timeout: 120000 });
-          return r.data;
-        };
+        pending.push({ resume, resumeHash, resumeDoc });
+      }
 
-        let matchPayload = null;
-        let matchErr = null;
+      if (pending.length === 0) continue;
+
+      // One request for the whole batch. Sending one resume per request made the
+      // matching service re-extract the job description every single time - the
+      // dominant cost of a multi-resume submission.
+      const postMatch = async (entries) => {
+        const fd = new FormData();
+        for (const { resume } of entries) {
+          fd.append('resumes', resume.buffer, resume.originalname);
+        }
+        fd.append('job_description', jobDescription.buffer, jobDescription.originalname);
+        const r = await axios.post(process.env.RESUME_JD_MATCHING, fd, { headers: fd.getHeaders(), timeout: 300000 });
+        return r.data;
+      };
+
+      // matchedByIndex[i] holds the match payload for pending[i].
+      const matchedByIndex = new Array(pending.length).fill(null);
+      const errorByIndex = new Array(pending.length).fill(null);
+
+      try {
+        const d = await postMatch(pending);
+        const batch = d?.['POST Response'] || [];
+        for (const entry of batch) {
+          const i = typeof entry.resumeIndex === 'number' ? entry.resumeIndex : batch.indexOf(entry);
+          if (i >= 0 && i < pending.length) matchedByIndex[i] = [entry];
+        }
+        for (const e of (d?.errors || [])) {
+          if (typeof e.resumeIndex === 'number') errorByIndex[e.resumeIndex] = e.error;
+        }
+      } catch (e) {
+        const reason = e.response?.data?.errors?.[0]?.error || e.response?.data?.error || e.message;
+        for (let i = 0; i < pending.length; i++) errorByIndex[i] = reason;
+      }
+
+      // OCR fallback, only for resumes whose failure looks like unreadable text.
+      const isTextExtractionError = (msg) => {
+        if (!msg || typeof msg !== 'string') return false;
+        const triggers = ['no text', 'text extraction', 'empty pdf', 'unable to read', 'cannot extract', 'no content', 'blank page', 'text not found', 'could not extract', 'failed to process'];
+        return triggers.some(t => msg.toLowerCase().includes(t));
+      };
+
+      for (let i = 0; i < pending.length; i++) {
+        if (matchedByIndex[i] || !isTextExtractionError(errorByIndex[i])) continue;
         try {
-          const d = await postMatch(resume.buffer, resume.originalname);
-          if (d && d['POST Response']) matchPayload = d['POST Response'];
-          else matchErr = d?.error || 'No match returned';
-        } catch (e) {
-          matchErr = e.response?.data?.errors?.[0]?.error || e.response?.data?.error || e.message;
-        }
-
-        if (!matchPayload) {
-          try {
-            const isTextExtractionError = (msg) => {
-              if (!msg || typeof msg !== 'string') return false;
-              const triggers = ['no text', 'text extraction', 'empty pdf', 'unable to read', 'cannot extract', 'no content', 'blank page', 'text not found', 'could not extract', 'failed to process'];
-              return triggers.some(t => msg.toLowerCase().includes(t));
-            };
-
-            if (isTextExtractionError(matchErr)) {
-              const { ocrPdfToText, buildTextPdf } = require('../services/ocrService');
-              const ocrText = await ocrPdfToText(resume.buffer);
-              if (ocrText && ocrText.length > 50) {
-                const textPdf = await buildTextPdf(ocrText, resume.originalname);
-                const d2 = await postMatch(textPdf, resume.originalname);
-                if (d2 && d2['POST Response']) {
-                  matchPayload = d2['POST Response'];
-                  matchErr = null;
-                }
-              }
+          const { ocrPdfToText, buildTextPdf } = require('../services/ocrService');
+          const ocrText = await ocrPdfToText(pending[i].resume.buffer);
+          if (ocrText && ocrText.length > 50) {
+            const textPdf = await buildTextPdf(ocrText, pending[i].resume.originalname);
+            const retry = await postMatch([
+              { resume: { buffer: textPdf, originalname: pending[i].resume.originalname } },
+            ]);
+            const first = retry?.['POST Response']?.[0];
+            if (first) {
+              matchedByIndex[i] = [first];
+              errorByIndex[i] = null;
             }
-          } catch (ocrErr) {
-            console.error('OCR fallback failed:', ocrErr.message);
           }
+        } catch (ocrErr) {
+          console.error('OCR fallback failed:', ocrErr.message);
         }
+      }
+
+      for (let i = 0; i < pending.length; i++) {
+        const { resume, resumeHash, resumeDoc } = pending[i];
+        const matchPayload = matchedByIndex[i];
 
         if (matchPayload) {
           const savedResponse = await ApiResponse.create({
@@ -105,20 +134,22 @@ exports.submit = async (req, res, next) => {
 
           const extractedEmail = matchPayload?.[0]?.["Resume Data"]?.email;
           if (extractedEmail) {
-            await sendConsentEmail(extractedEmail, savedResponse.id);
+            // Fire-and-forget: an SMTP round-trip per candidate inside the
+            // request path added seconds to every submission.
+            setImmediate(() => {
+              sendConsentEmail(extractedEmail, savedResponse.id)
+                .catch((err) => console.error('Consent email failed:', err.message));
+            });
           }
           emitApiResponseUpdate(savedResponse);
           results.push({ resumeId: resumeDoc.id, jobDescriptionId: jobDescDoc.id, matchingResult: matchPayload });
         } else {
-          failures.push({ resume: resume.originalname, reason: matchErr || 'Matching failed' });
+          failures.push({ resume: resume.originalname, reason: errorByIndex[i] || 'Matching failed' });
         }
       }
     }
 
-    await User.increment(
-      { usageJdUploads: files.job_description.length, usageResumeUploads: files.resumes.length },
-      { where: { id: req.user.id } }
-    );
+    // AI matching is unlimited — usage counters are no longer tracked/enforced here.
 
     if (files.job_description && files.job_description.length > 0) {
       const jobDescriptionFile = files.job_description[0];

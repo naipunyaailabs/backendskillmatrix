@@ -5,6 +5,7 @@ const SqlModels = require('../models/sequelize');
 const { User: SqlUser, PasswordResetToken: SqlPasswordResetToken } = SqlModels;
 const { transporter } = require('../utils/email');
 const { generateResetToken } = require('../utils/random');
+const { toUserView } = require('../utils/userView');
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -289,7 +290,7 @@ exports.logout = async (req, res, next) => {
 exports.getUser = async (req, res, next) => {
   try {
     const user = await SqlUser.findByPk(req.user.id, { attributes: { exclude: ['password'] } });
-    res.status(200).json({ user });
+    res.status(200).json({ user: toUserView(user) });
   } catch (error) {
     console.error('Get user error:', error);
     res.status(500).json({ message: 'Server error.' });

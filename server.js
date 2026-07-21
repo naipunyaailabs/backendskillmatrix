@@ -2596,7 +2596,7 @@ app.post('/api/validate-jd', authenticateJWT, upload.single('job_description'), 
 
 // ===== AI JD Creation: generate from role + function, save to JD Library =====
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const GROQ_MODEL = process.env.GROQ_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct';
+const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 
 async function groqChat(system, user, { temperature = 0.5, max_tokens = 1800 } = {}) {
   const resp = await axios.post(
@@ -2914,8 +2914,20 @@ app.post('/api/job-postings', authenticateJWT, async (req, res) => {
     const desc = descriptionText || jdDoc?.descriptionText || resolvedTitle;
 
     const channelResults = [];
-    let publicId = null;
-    let jobPostId = null;
+
+    // A board channel can only share a link that points somewhere, so the real
+    // SkillMatrix listing is always created (whenever any channel is selected).
+    // `careers` just controls whether it's also surfaced on the public careers page.
+    const poster = await getOrCreateJobPoster(hrUser);
+    const publicId = uuidv4();
+    const jobPost = await SqlModels.JobPost.create({
+      title: resolvedTitle, companyName: company, location: loc, experience: exp,
+      jobType: empType, department: dept, skillsRequired: skills,
+      salaryRange, descriptionText: desc,
+      publicId, postedById: poster.id,
+    });
+    const jobPostId = jobPost.id;
+    const hostedUrl = `${process.env.FRONTEND_URL}/jobs/${publicId}`;
 
     const externalChannels = channels.filter((ch) => ch !== 'careers');
     const externalResults = await postExternalChannels(externalChannels, {
@@ -2928,23 +2940,14 @@ app.post('/api/job-postings', authenticateJWT, async (req, res) => {
       skillsRequired: skills,
       salaryRange,
       descriptionText: desc,
-    });
+    }, hostedUrl);
 
     for (const ch of channels) {
       if (ch === 'careers') {
-        // Real public listing on the app's careers page
-        const poster = await getOrCreateJobPoster(hrUser);
-        publicId = uuidv4();
-        const jp = await SqlModels.JobPost.create({
-          title: resolvedTitle, companyName: company, location: loc, experience: exp,
-          jobType: empType, department: dept, skillsRequired: skills,
-          salaryRange, descriptionText: desc,
-          publicId, postedById: poster.id,
-        });
-        jobPostId = jp.id;
+        // The hosted listing, featured on the app's public careers page.
         channelResults.push({
           name: 'careers', status: 'posted', reference: publicId,
-          url: `${process.env.FRONTEND_URL}/jobs/${publicId}`, simulated: false, postedAt: new Date(),
+          hostedUrl, url: hostedUrl, live: true, postedAt: new Date(),
         });
       } else {
         const match = externalResults.find((entry) => entry.name === ch);
@@ -2952,8 +2955,10 @@ app.post('/api/job-postings', authenticateJWT, async (req, res) => {
           name: ch,
           status: match?.status || 'failed',
           reference: match?.reference || '',
-          url: match?.url || '',
-          simulated: match?.simulated ?? true,
+          hostedUrl: match?.hostedUrl || hostedUrl,
+          shareUrl: match?.shareUrl || '',
+          url: match?.url || match?.shareUrl || '',
+          live: match?.live ?? false,
           postedAt: match?.postedAt || new Date(),
           error: match?.error || '',
         });

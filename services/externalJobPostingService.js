@@ -23,21 +23,24 @@ function buildChannelReference(channel, payload) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}-${slug}`.toUpperCase();
 }
 
-function buildChannelUrl(channel, reference) {
-  const ref = String(reference || '').toLowerCase();
-  switch (channel) {
-    case 'naukri':
-      return `https://www.naukri.com/job-listings-${ref}`;
+// Build the URL a "Share" action opens for a board channel. The thing being
+// shared is always the REAL SkillMatrix hosted listing (hostedUrl). LinkedIn
+// has a public share-intent that pre-fills a post with the link; Naukri/Indeed
+// have no public share endpoint, so the shareable link is the hosted URL itself
+// (recruiter copies it to post). No fabricated/dead board URLs.
+function buildShareUrl(channel, hostedUrl) {
+  const url = String(hostedUrl || '');
+  switch (normalizeChannelName(channel)) {
     case 'linkedin':
-      return `https://www.linkedin.com/jobs/view/${ref}`;
+      return `https://www.linkedin.com/sharing/share-offsite/?url=${encodeURIComponent(url)}`;
+    case 'naukri':
     case 'indeed':
-      return `https://in.indeed.com/viewjob?jk=${ref}`;
     default:
-      return '';
+      return url;
   }
 }
 
-function buildExternalPostingPlan(payload = {}, defaults = {}) {
+function buildExternalPostingPlan(payload = {}, defaults = {}, hostedUrl = '') {
   const channels = Array.isArray(payload?.channels) ? payload.channels : EXTERNAL_CHANNELS;
   return channels
     .filter(Boolean)
@@ -48,8 +51,10 @@ function buildExternalPostingPlan(payload = {}, defaults = {}) {
         name,
         status: 'pending',
         reference: '',
-        url: '',
-        simulated: true,
+        hostedUrl,
+        shareUrl: buildShareUrl(name, hostedUrl),
+        url: buildShareUrl(name, hostedUrl),
+        live: false,
         postedAt: null,
         error: '',
         payload: {
@@ -69,24 +74,28 @@ function buildExternalPostingPlan(payload = {}, defaults = {}) {
 }
 
 function applyChannelPostingResult(step, result = {}) {
+  const shareUrl = result?.shareUrl || step.shareUrl || '';
   return {
     ...step,
     status: result?.status || 'failed',
     reference: result?.reference || step.reference || '',
-    url: result?.url || step.url || '',
-    simulated: result?.simulated ?? step.simulated ?? true,
+    hostedUrl: result?.hostedUrl || step.hostedUrl || '',
+    shareUrl,
+    url: result?.url || shareUrl || step.url || '',
+    live: result?.live ?? step.live ?? false,
     postedAt: result?.postedAt || step.postedAt || new Date(),
     error: result?.error || '',
   };
 }
 
-async function postToExternalChannel(channel, payload = {}) {
+async function postToExternalChannel(channel, payload = {}, hostedUrl = '') {
   const name = normalizeChannelName(channel);
   const reference = buildChannelReference(name, payload);
-  const url = buildChannelUrl(name, reference);
+  const shareUrl = buildShareUrl(name, hostedUrl);
   const liveEndpoint = process.env[`JOB_BOARD_${name.toUpperCase()}_API_URL`];
   const apiKey = process.env[`JOB_BOARD_${name.toUpperCase()}_API_KEY`];
 
+  // A real board integration: hand it the SkillMatrix hosted link to post.
   if (liveEndpoint) {
     try {
       const response = await axios.post(
@@ -95,6 +104,7 @@ async function postToExternalChannel(channel, payload = {}) {
           channel: name,
           job: payload,
           reference,
+          hostedUrl,
         },
         {
           headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined,
@@ -106,8 +116,10 @@ async function postToExternalChannel(channel, payload = {}) {
       return {
         status: isSuccess ? 'posted' : 'failed',
         reference: response?.data?.reference || reference,
-        url: response?.data?.url || url,
-        simulated: false,
+        hostedUrl,
+        shareUrl,
+        url: response?.data?.url || shareUrl,
+        live: true,
         postedAt: new Date(),
         error: isSuccess ? '' : (response?.data?.error || 'Posting failed'),
       };
@@ -115,29 +127,35 @@ async function postToExternalChannel(channel, payload = {}) {
       return {
         status: 'failed',
         reference,
-        url,
-        simulated: false,
+        hostedUrl,
+        shareUrl,
+        url: shareUrl,
+        live: true,
         postedAt: new Date(),
         error: error?.response?.data?.error || error?.message || 'Posting failed',
       };
     }
   }
 
+  // No integration configured: the board "post" is the hosted SkillMatrix link,
+  // ready to share (one-click intent for LinkedIn, copy-to-post otherwise).
   return {
-    status: 'posted',
+    status: 'shared',
     reference,
-    url,
-    simulated: true,
+    hostedUrl,
+    shareUrl,
+    url: shareUrl,
+    live: false,
     postedAt: new Date(),
     error: '',
   };
 }
 
-async function postExternalChannels(channels = [], payload = {}) {
-  const plan = buildExternalPostingPlan({ channels, ...payload }, payload);
+async function postExternalChannels(channels = [], payload = {}, hostedUrl = '') {
+  const plan = buildExternalPostingPlan({ channels, ...payload }, payload, hostedUrl);
   const results = [];
   for (const step of plan) {
-    const result = await postToExternalChannel(step.name, step.payload);
+    const result = await postToExternalChannel(step.name, step.payload, hostedUrl);
     results.push(applyChannelPostingResult(step, result));
   }
   return results;
