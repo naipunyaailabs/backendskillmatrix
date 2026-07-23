@@ -28,8 +28,8 @@
       totalExperienceYears: 0,
       skills, experience, education: [],
       source: 'linkedin',
-      sourceUrl: o.url || (typeof location !== 'undefined' && doc.location ? doc.location.href : '') || '',
-      rawText: t(doc.querySelector('main')) || '',
+      sourceUrl: o.url || '',
+      rawText: t(doc.querySelector('main')),
     };
   }
 

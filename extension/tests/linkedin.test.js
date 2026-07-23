@@ -55,4 +55,5 @@ test('parseLinkedInProfile returns a valid shape even on an empty document', () 
   assert.deepEqual(p.experience, []);
   assert.deepEqual(p.skills, []);
   assert.equal(p.source, 'linkedin');
+  assert.equal(p.sourceUrl, '');
 });
