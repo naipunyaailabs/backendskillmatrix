@@ -15,6 +15,17 @@ exports.login = async (req, res) => {
     if (!user) return res.status(400).json({ message: 'Invalid email or password.' });
     const ok = await bcrypt.compare(password, user.password);
     if (!ok) return res.status(400).json({ message: 'Invalid email or password.' });
+    if (!user.isAdmin) {
+      if (!user.isEmailVerified) {
+        return res.status(400).json({ message: 'Please verify your email first.' });
+      }
+      if (!user.isApproved) {
+        return res.status(400).json({ message: 'Your account is pending admin approval.' });
+      }
+      if (user.subscriptionPlan === 'trial' && user.subscriptionExpiresAt && new Date() > user.subscriptionExpiresAt) {
+        return res.status(400).json({ message: 'Trial expired. Contact admin.' });
+      }
+    }
     const token = jwt.sign({ id: user.id, isAdmin: user.isAdmin, email: user.email }, JWT_SECRET, { expiresIn: '1h' });
     res.status(200).json({
       token,
@@ -93,7 +104,7 @@ exports.ingest = async (req, res) => {
     res.status(200).json({ candidate, updated: false });
   } catch (error) {
     console.error('[extension] ingest error:', error.message);
-    res.status(500).json({ error: 'Failed to ingest candidate', details: error.message });
+    res.status(500).json({ error: 'Failed to ingest candidate', details: process.env.NODE_ENV === 'development' ? error.message : undefined });
   }
 };
 
