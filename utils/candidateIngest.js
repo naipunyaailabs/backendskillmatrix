@@ -3,10 +3,10 @@ const crypto = require('crypto');
 const ALLOWED_SOURCES = ['linkedin', 'naukri', 'pdf', 'docx'];
 
 function candidateDedupeHash(userId, ids = {}) {
-  const emailNorm = (ids.email || '').trim().toLowerCase();
-  const phoneNorm = (ids.phone || '').replace(/\D/g, '');
-  const url = (ids.sourceUrl || '').trim();
-  const name = (ids.name || '').trim().toLowerCase();
+  const emailNorm = String(ids.email || '').trim().toLowerCase();
+  const phoneNorm = String(ids.phone || '').replace(/\D/g, '');
+  const url = String(ids.sourceUrl || '').trim();
+  const name = String(ids.name || '').trim().toLowerCase();
   const key = emailNorm || phoneNorm || url || name;
   if (!key) throw new Error('no identifier');
   return crypto.createHash('sha256').update(`${userId}:${key}`).digest('hex');
