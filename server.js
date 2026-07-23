@@ -115,6 +115,7 @@ app.use('/api', reportRoutes);
 app.use('/api', interviewRoutes);
 app.use('/api', decisionRoutes);
 app.use('/api', analyticsRoutes);
+app.use('/api/extension', require('./routes/extensionRoutes'));
 
 // Schemas
 // SendGrid configuration
