@@ -1,7 +1,7 @@
 const axios = require('axios');
 const FormData = require('form-data');
 const { Op } = require('sequelize');
-const { Resume, JobDescription, ApiResponse, AssessmentSession, TestResult, ScheduledTest } = require('../models/sequelize');
+const { Resume, JobDescription, ApiResponse, AssessmentSession, TestResult, ScheduledTest, JobPoster, JobPost, Application } = require('../models/sequelize');
 const { calculateHash } = require('../utils/hash');
 const { storageService } = require('../utils/storage');
 const { handleAutomaticJobPosting, postExternalChannels } = require('../services/externalJobPostingService');
@@ -239,7 +239,35 @@ exports.candidateFiltering = async (req, res, next) => {
       }));
     }
 
-    res.status(200).json([...enrichedResponses, ...scheduledCandidates]);
+    // Job-portal applicants: candidates who applied to a JobPost posted by this
+    // user (matched via JobPoster.email === req.user.email). These come in through
+    // the public application flow and have no ApiResponse match, so without this
+    // step they show in the recruiter dashboard but never in All Candidates.
+    const applicationCandidates = [];
+    const poster = await JobPoster.findOne({ where: { email: req.user.email } });
+    if (poster) {
+      const jobs = await JobPost.findAll({ where: { postedById: poster.id } });
+      const jobMap = jobs.reduce((m, j) => { m[String(j.id)] = j; return m; }, {});
+      const applications = await Application.findAll({ where: { jobId: jobs.map(j => j.id) }, order: [['appliedAt', 'DESC']] });
+      for (const app of applications) {
+        const email = (app.candidateEmail || '').toLowerCase();
+        if (!email || seenEmails.has(email)) continue;
+        seenEmails.add(email);
+        const job = jobMap[String(app.jobId)];
+        applicationCandidates.push(makeCandidate('app', app, {
+          name: app.candidateName,
+          email: app.candidateEmail,
+          phone: app.candidatePhone,
+          jobTitle: job?.title,
+          resumeId: app.resumeFile ? { title: 'Application Resume', filename: app.resumeFile, s3Key: app.resumeFile } : null,
+          jobDescriptionId: job ? { title: job.title } : null,
+          createdAt: app.appliedAt,
+          source: 'job-application',
+        }));
+      }
+    }
+
+    res.status(200).json([...enrichedResponses, ...scheduledCandidates, ...applicationCandidates]);
   } catch (error) {
     console.error('Candidate filtering error:', error.message);
     res.status(500).json({ error: 'Failed to fetch candidate filtering data.' });

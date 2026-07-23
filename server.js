@@ -5017,8 +5017,18 @@ app.post('/jobportal/post', authenticateJobPoster, upload.single('jobDescription
 
 app.get('/jobportal/myjobs', authenticateJobPoster, async (req, res) => {
   try {
-    const jobs = await SqlModels.JobPost.findAll({ where: { postedById: req.user.id }, order: [['createdAt', 'DESC']] });
-    res.status(200).json({ jobs });
+    const jobs = await SqlModels.JobPost.findAll({
+      where: { postedById: req.user.id },
+      order: [['createdAt', 'DESC']],
+      include: [{ model: SqlModels.Application }],
+    });
+    const jobsJson = jobs.map((j) => {
+      const o = j.toJSON();
+      o.applications = o.Applications || [];
+      delete o.Applications;
+      return o;
+    });
+    res.status(200).json({ jobs: jobsJson });
   } catch (err) {
     res.status(500).json({ message: 'Failed to fetch jobs' });
   }
@@ -5140,6 +5150,93 @@ const downloadResume = async (applicationId, candidateName) => {
 
 
 
+// Runs a public job applicant's resume through the same resume<->JD matching
+// pipeline the dashboard upload flow uses, so the applicant also surfaces in
+// "All Candidates" (with a match score + role) instead of living only in the
+// Job Portal. Fire-and-forget: matching can take many seconds and must never
+// block the applicant's submit response.
+async function syncApplicationToDashboard({ job, resumeBuffer, resumeName, resumeMime }) {
+  try {
+    if (!resumeBuffer || !resumeBuffer.length) return;
+
+    // 1. Resolve which dashboard owns this. A JobPoster is keyed to a User by
+    //    email (see getOrCreateJobPoster), so the candidate lands in the right
+    //    recruiter's list.
+    const poster = await SqlModels.JobPoster.findByPk(job.postedById);
+    if (!poster) return;
+    const owner = await SqlModels.User.findOne({ where: { email: poster.email } });
+    if (!owner) {
+      console.warn(`[apply-match] No dashboard user for poster ${poster.email}; skipping.`);
+      return;
+    }
+
+    // 2. The matcher needs a JD file. Prefer the uploaded JD; otherwise build a
+    //    PDF from the stored description text.
+    let jdKey = job.jobDescriptionFile || null;
+    let jdBuffer;
+    let jdName;
+    if (job.jobDescriptionFile) {
+      const { stream } = await getS3ReadStream(job.jobDescriptionFile);
+      jdBuffer = await streamToBuffer(stream);
+      jdName = `JD_${(job.title || 'job').replace(/\s+/g, '_')}${path.extname(job.jobDescriptionFile) || '.pdf'}`;
+    } else if (job.descriptionText && job.descriptionText.trim()) {
+      jdBuffer = await buildTextPdf(job.descriptionText, `${job.title || 'job'}.pdf`);
+      jdName = `${(job.title || 'job').replace(/\s+/g, '_')}.pdf`;
+    } else {
+      console.warn(`[apply-match] Job ${job.id} has no JD file or text; cannot match.`);
+      return;
+    }
+
+    // 3. Dedup: this resume<->JD pair may already be scored.
+    const resumeHash = calculateHash(resumeBuffer);
+    const jdHash = calculateHash(jdBuffer);
+    const combinedHash = `${resumeHash}-${jdHash}`;
+    if (await SqlModels.ApiResponse.findOne({ where: { hash: combinedHash } })) return;
+
+    // 4. Resolve/store Resume + JobDescription rows (ApiResponse FKs are NOT NULL).
+    let resumeDoc = await SqlModels.Resume.findOne({ where: { hash: resumeHash } });
+    if (!resumeDoc) {
+      const key = `resumes/${Date.now()}_${resumeName}`;
+      await uploadToS3(resumeBuffer, key, resumeMime || 'application/pdf');
+      resumeDoc = await SqlModels.Resume.create({
+        title: resumeName, s3Key: key, filename: resumeName, hash: resumeHash, userId: owner.id,
+      });
+    }
+    let jdDoc = await SqlModels.JobDescription.findOne({ where: { hash: jdHash } });
+    if (!jdDoc) {
+      if (!jdKey) {
+        jdKey = `job_descriptions/${Date.now()}_${jdName}`;
+        await uploadToS3(jdBuffer, jdKey, 'application/pdf');
+      }
+      jdDoc = await SqlModels.JobDescription.create({
+        title: job.title || jdName, s3Key: jdKey, filename: jdName, hash: jdHash,
+        userId: owner.id, descriptionText: job.descriptionText || null,
+      });
+    }
+
+    // 5. Run the matcher (same service /api submit uses).
+    const fd = new FormData();
+    fd.append('resumes', resumeBuffer, resumeName);
+    fd.append('job_description', jdBuffer, jdName);
+    const r = await axios.post(process.env.RESUME_JD_MATCHING, fd, { headers: fd.getHeaders(), timeout: 300000 });
+    const entry = r.data?.['POST Response']?.[0];
+    if (!entry) {
+      console.warn(`[apply-match] Matcher returned no result for application to job ${job.id}.`);
+      return;
+    }
+
+    // 6. Persist as an ApiResponse -> now visible in /dashboard/candidates.
+    const saved = await SqlModels.ApiResponse.create({
+      resumeId: resumeDoc.id, jobDescriptionId: jdDoc.id, userId: owner.id,
+      matchingResult: [entry], hash: combinedHash,
+    });
+    if (typeof io !== 'undefined' && io && io.emit) io.emit('apiResponseUpdated', saved);
+    console.log(`[apply-match] Application to "${job.title}" added to dashboard for ${owner.email}.`);
+  } catch (err) {
+    console.error('[apply-match] Failed to sync application to dashboard:', err.message);
+  }
+}
+
 // Candidate application
 app.post('/public/apply/:jobId', upload.single('resume'), async (req, res) => {
   try {
@@ -5160,6 +5257,19 @@ app.post('/public/apply/:jobId', upload.single('resume'), async (req, res) => {
       candidatePhone: req.body.phone,
       resumeFile: resumeKey
     });
+
+    // Also surface this applicant in the dashboard "All Candidates" view by
+    // scoring their resume against the job. Fire-and-forget so the applicant's
+    // response isn't blocked on a multi-second match.
+    if (req.file && req.file.buffer) {
+      const resumeBuffer = req.file.buffer;
+      const resumeName = req.file.originalname;
+      const resumeMime = req.file.mimetype;
+      setImmediate(() => {
+        syncApplicationToDashboard({ job, resumeBuffer, resumeName, resumeMime })
+          .catch((err) => console.error('[apply-match] background error:', err.message));
+      });
+    }
 
     // TODO: Send email notification to HR
     res.json({ success: true });
