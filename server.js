@@ -2628,30 +2628,52 @@ function parseJdMeta(jdText) {
     'employment type': 'employmentType', department: 'department',
     'experience required': 'experience', experience: 'experience',
   };
+  // A real skill is a short tag/keyword ("Python", "Machine Learning"), NOT a
+  // prose requirement sentence ("Strong communication and teamwork abilities.").
+  // Prose words below signal a sentence, so multi-word entries containing them
+  // are rejected — this is what stopped garbage chips on the public job view.
+  const PROSE = /\b(and|or|with|for|the|to|in|of|is|are|will|should|must|ability|abilities|experience|strong|excellent|good|understanding|knowledge|proficiency|familiarity|solving|related|various|such|able)\b/i;
+  const skillHeading = /^(required skills|key skills|technical skills|skills)$/;
+  const pushSkill = (raw) => {
+    // Trim a trailing "– description" / "- description" / ": description" ONLY when
+    // the separator is space-bounded, so intra-word hyphens survive
+    // ("problem-solving", "test-driven" stay intact).
+    let s = String(raw)
+      .replace(/^[-•*]\s+/, '')
+      .replace(/\s+[–—]\s+.*$/, '')
+      .replace(/\s+-\s+.*$/, '')
+      .replace(/:\s+.*$/, '')
+      .replace(/[.;,]+$/, '')
+      .trim();
+    if (!s) return;
+    const words = s.split(/\s+/);
+    const isProse = words.length > 4 || (words.length > 2 && PROSE.test(s));
+    if (s.length >= 2 && s.length <= 40 && /[a-zA-Z]/.test(s) && !/^\d+\+?$/.test(s) && !isProse) {
+      meta.skillsRequired.push(s);
+    }
+  };
+
   let inSkills = false;
   for (const line of lines) {
     if (!line) continue;
     const kv = line.match(/^([A-Za-z /&]+):\s*(.+)$/);
-    if (kv && keyMap[kv[1].trim().toLowerCase()]) {
-      meta[keyMap[kv[1].trim().toLowerCase()]] = kv[2].trim();
-      inSkills = false;
-      continue;
+    if (kv) {
+      const key = kv[1].trim().toLowerCase();
+      if (keyMap[key]) { meta[keyMap[key]] = kv[2].trim(); inSkills = false; continue; }
+      // Inline "Skills: Python, TensorFlow, AWS" — split the comma list into tags.
+      if (skillHeading.test(key)) { kv[2].split(/[,;|]/).forEach(pushSkill); inSkills = true; continue; }
     }
     const low = line.toLowerCase().replace(/:$/, '');
-    if (/^(required skills|key skills|technical skills|skills)\b/.test(low)) { inSkills = true; continue; }
+    if (skillHeading.test(low)) { inSkills = true; continue; }
     if (inSkills) {
       if (/^[-•*]\s+/.test(line)) {
-        const s = line.replace(/^[-•*]\s+/, '').replace(/\s*[–:-].*$/, '').trim();
-        // keep tag-like skills; drop pure numbers / too short / overly long sentences
-        if (s && s.length >= 3 && s.length <= 50 && !/^\d+\+?$/.test(s) && /[a-zA-Z]/.test(s)) {
-          meta.skillsRequired.push(s);
-        }
+        pushSkill(line);
       } else if (/^[A-Z]/.test(line) && line.length < 50 && !/[.,]$/.test(line)) {
         inSkills = false; // next heading ends the skills block
       }
     }
   }
-  meta.skillsRequired = meta.skillsRequired.slice(0, 12);
+  meta.skillsRequired = [...new Set(meta.skillsRequired)].slice(0, 12);
   return meta;
 }
 
@@ -2781,6 +2803,7 @@ Location:
 Employment Type:
 Department:
 Experience Required:
+Skills: (a single line, comma-separated list of 6-12 CONCISE skill keywords or technologies ONLY — e.g. "Python, TensorFlow, PyTorch, AWS, NLP, Pandas" — no sentences, no descriptions)
 
 About the Role
 Key Responsibilities (use "- " bullets)

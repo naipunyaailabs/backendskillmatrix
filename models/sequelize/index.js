@@ -140,6 +140,59 @@ Report.belongsTo(User, { foreignKey: 'userId' });
 Report.hasMany(MergedDocument, { foreignKey: 'reportId' });
 TestResult.belongsTo(User, { foreignKey: 'userId' });
 
+// ---------------------------------------------------------------------------
+// MSSQL JSON parse-on-read (global, all models).
+// On the tedious/mssql dialect Sequelize's DataTypes.JSON persists a string and
+// does NOT parse it back on read, so every JSON column (matchingResult,
+// skillsRequired, voiceQuestions, questions, channels, documents, videoAnalysis,
+// offerDetails, ...) came back as a raw string — breaking `x[0]`, `.map`,
+// `.length`, `.slice().map()` all over the app. Parse them once here so every
+// find returns real objects/arrays. Writes are unchanged.
+// ---------------------------------------------------------------------------
+function parseJsonAttributes(instance) {
+  if (!instance || typeof instance !== 'object') return;
+  const attrs = instance.constructor && instance.constructor.rawAttributes;
+  if (!attrs) return; // raw:true rows / plain objects are skipped
+  for (const key of Object.keys(attrs)) {
+    const type = attrs[key].type;
+    const name = type && (type.key || (type.constructor && type.constructor.key) ||
+      (typeof type.toString === 'function' && type.toString()));
+    if (typeof name !== 'string' || !name.toUpperCase().includes('JSON')) continue;
+    const raw = typeof instance.getDataValue === 'function' ? instance.getDataValue(key) : instance[key];
+    if (typeof raw !== 'string') continue;
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof instance.setDataValue === 'function') instance.setDataValue(key, parsed);
+      else instance[key] = parsed;
+    } catch (_) { /* not valid JSON — leave as-is */ }
+  }
+  // Eager-loaded associations (includes) carry their own instances — parse them too.
+  const bag = instance.dataValues || instance;
+  for (const v of Object.values(bag)) {
+    if (Array.isArray(v)) v.forEach(parseJsonAttributes);
+    else if (v && typeof v === 'object' && v.constructor && v.constructor.rawAttributes) parseJsonAttributes(v);
+  }
+}
+
+sequelize.addHook('afterFind', (result) => {
+  if (!result) return;
+  if (Array.isArray(result)) result.forEach(parseJsonAttributes);
+  else parseJsonAttributes(result);
+});
+
+// create()/update()/save() return an instance whose JSON columns can still be
+// raw strings (afterFind doesn't fire for writes) — e.g. POST /api/job-postings
+// returned `channels` as a string, crashing the client with `list.find is not a
+// function`. Parse on the write path too so every returned instance is normalized.
+const parseOne = (instance) => parseJsonAttributes(instance);
+sequelize.addHook('afterCreate', parseOne);
+sequelize.addHook('afterUpdate', parseOne);
+sequelize.addHook('afterSave', parseOne);
+sequelize.addHook('afterUpsert', (result) => {
+  if (Array.isArray(result)) result.forEach(parseJsonAttributes);
+  else parseJsonAttributes(result);
+});
+
 module.exports = {
   sequelize,
   User,

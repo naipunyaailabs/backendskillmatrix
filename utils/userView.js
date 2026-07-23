@@ -16,6 +16,13 @@ function toUserView(user) {
   if (!user) return user;
   const plain = typeof user.get === 'function' ? user.get({ plain: true }) : { ...user };
 
+  // Mongo exposed the primary key as `_id`; the SQL migration made it `id`, but
+  // the frontend (AdminDashboard approve/reject/manage, AdminUserDetail, ...)
+  // still reads `user._id`. Without this alias those actions send
+  // `/admin/approve-user/undefined` -> "User not found". Alias id -> _id here so
+  // every user API response keeps working, matching the subscription shim below.
+  if (plain._id === undefined && plain.id !== undefined) plain._id = plain.id;
+
   plain.subscription = {
     plan: plain.subscriptionPlan ?? 'trial',
     startedAt: plain.subscriptionStartedAt ?? null,

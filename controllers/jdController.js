@@ -329,6 +329,7 @@ Location:
 Employment Type:
 Department:
 Experience Required:
+Skills: (a single line, comma-separated list of 6-12 CONCISE skill keywords or technologies ONLY — e.g. "Python, TensorFlow, PyTorch, AWS, NLP, Pandas" — no sentences, no descriptions)
 
 About the Role
 Key Responsibilities (use "- " bullets)
