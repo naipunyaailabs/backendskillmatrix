@@ -1,0 +1,45 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { font: 13px/1.4 system-ui, sans-serif; width: 280px; margin: 0; padding: 14px; color: #0f172a; }
+    h1 { font-size: 14px; margin: 0 0 10px; }
+    label { display: block; margin: 8px 0 2px; font-weight: 600; }
+    input { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; }
+    button { margin-top: 12px; width: 100%; padding: 8px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; }
+    button.secondary { background: #e2e8f0; color: #0f172a; }
+    .status { margin-top: 10px; min-height: 16px; font-size: 12px; }
+    .status.err { color: #dc2626; }
+    .status.ok { color: #16a34a; }
+    .hidden { display: none; }
+    details { margin-top: 12px; } summary { cursor: pointer; color: #475569; }
+  </style>
+</head>
+<body>
+  <h1>SkillMatrix Capture</h1>
+
+  <div id="loginView">
+    <label>Email</label>
+    <input id="email" type="email" autocomplete="username" />
+    <label>Password</label>
+    <input id="password" type="password" autocomplete="current-password" />
+    <button id="loginBtn">Log in</button>
+  </div>
+
+  <div id="loggedInView" class="hidden">
+    <p>Logged in ✓</p>
+    <button id="logoutBtn" class="secondary">Log out</button>
+  </div>
+
+  <details>
+    <summary>Settings</summary>
+    <label>API base URL</label>
+    <input id="apiBase" type="url" placeholder="http://localhost:5000" />
+    <button id="saveApiBtn" class="secondary">Save API URL</button>
+  </details>
+
+  <div id="status" class="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
