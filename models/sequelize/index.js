@@ -22,6 +22,7 @@ const Report = require('./report')(sequelize);
 const ScheduledTest = require('./scheduledTest')(sequelize);
 const TestResult = require('./testResult')(sequelize);
 const VoiceAnswer = require('./voiceAnswer')(sequelize);
+const Candidate = require('./candidate')(sequelize);
 
 // ---- User (parent of most entities) ----
 User.hasMany(Resume, { foreignKey: 'userId' });
@@ -40,6 +41,8 @@ User.hasMany(DocumentCollection, { foreignKey: 'verifiedById', as: 'verifiedDocu
 User.hasMany(DocumentCollection, { foreignKey: 'rejectedById', as: 'rejectedDocumentCollections' });
 User.hasMany(Interview, { foreignKey: 'scheduledById', as: 'scheduledInterviews' });
 User.hasMany(CandidateDecision, { foreignKey: 'decidedById', as: 'decidedCandidateDecisions' });
+User.hasMany(Candidate, { foreignKey: 'userId' });
+Candidate.belongsTo(User, { foreignKey: 'userId' });
 
 // ---- Resume ----
 Resume.belongsTo(User, { foreignKey: 'userId' });
@@ -201,6 +204,7 @@ module.exports = {
   ApiResponse,
   Application,
   AssessmentSession,
+  Candidate,
   CandidateDecision,
   DocumentCollection,
   Interview,
