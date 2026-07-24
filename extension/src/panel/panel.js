@@ -113,8 +113,9 @@ async function init() {
   const res = await send('GET_PENDING');
   const pending = res && res.ok ? res.data.pending : null;
   if (pending) {
-    // A dropped file arrives as { __file: true, ... } handled by dropzone via a
-    // separate session key; the scrape path sends parsedData directly.
+    // `smx_pending` holds the parsedData for both paths: scrapers send it directly
+    // via OPEN_REVIEW; the file path (RESUME_EXTRACT) writes it after parsing, with
+    // the raw bytes stashed separately under `smx_pending_file` (read below).
     render(pending);
   } else {
     setStatus('No capture yet. Click "Save to SkillMatrix" on a profile, or drop a resume file.', '');

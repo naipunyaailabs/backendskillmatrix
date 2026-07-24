@@ -72,7 +72,13 @@ const handlers = {
     await chrome.storage.session.set({ smx_pending_file: { base64, filename, mimetype } });
     await chrome.storage.session.set({ smx_pending: parsedData });
     const windowId = sender && sender.tab ? sender.tab.windowId : undefined;
-    if (windowId !== undefined && chrome.sidePanel.open) await chrome.sidePanel.open({ windowId });
+    // Auto-open is best-effort: the drop's user-activation can expire during a slow
+    // extract, making sidePanel.open() reject. The capture is already persisted above,
+    // so swallow that rejection — the user can open the panel manually (GET_PENDING
+    // still serves it) rather than seeing a false "extract failed".
+    if (windowId !== undefined && chrome.sidePanel.open) {
+      try { await chrome.sidePanel.open({ windowId }); } catch (_) { /* activation expired */ }
+    }
     return { parsedData };
   },
 };
