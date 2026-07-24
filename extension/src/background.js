@@ -50,6 +50,7 @@ const handlers = {
     await chrome.storage.session.remove('smx_pending');
     return { pending: smx_pending || null };
   },
+  async GET_TOKEN() { return { token: await getToken(), apiBase: await getApiBase() }; },
 };
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

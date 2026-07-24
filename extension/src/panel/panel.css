@@ -1,0 +1,15 @@
+/* backendskillmatrix/extension/src/panel/panel.css */
+body { font: 13px/1.5 system-ui, sans-serif; margin: 0; padding: 14px; color: #0f172a; }
+h1 { font-size: 15px; margin: 0 0 4px; }
+.source-badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #eff6ff; color: #1e40af; margin-bottom: 10px; text-transform: uppercase; }
+label { display: block; margin: 10px 0 2px; font-weight: 600; }
+input, textarea, select { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid #cbd5e1; border-radius: 6px; font: inherit; }
+textarea { min-height: 56px; resize: vertical; }
+.missing { border-color: #f59e0b; background: #fffbeb; }
+.row { display: flex; gap: 8px; } .row > div { flex: 1; }
+button { margin-top: 14px; width: 100%; padding: 9px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+.status { margin-top: 10px; min-height: 16px; font-size: 12px; }
+.status.err { color: #dc2626; } .status.ok { color: #16a34a; }
+.hint { color: #64748b; font-size: 12px; }
+.hidden { display: none; }

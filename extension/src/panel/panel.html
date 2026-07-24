@@ -1,0 +1,40 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="panel.css" />
+</head>
+<body>
+  <h1>Review candidate</h1>
+  <span id="sourceBadge" class="source-badge">—</span>
+
+  <div id="notLoggedIn" class="hidden">
+    <p class="hint">You are not logged in. Open the extension popup and log in first.</p>
+  </div>
+
+  <div id="form">
+    <label>Name <span class="hint">(required)</span></label>
+    <input id="f_name" />
+    <label>Email <span class="hint">(name or email required)</span></label>
+    <input id="f_email" type="email" />
+    <div class="row">
+      <div><label>Phone</label><input id="f_phone" /></div>
+      <div><label>Location</label><input id="f_location" /></div>
+    </div>
+    <label>Headline / Title</label>
+    <input id="f_headline" />
+    <label>Skills <span class="hint">(comma-separated)</span></label>
+    <input id="f_skills" />
+    <label>Experience <span class="hint">(one per line: Title @ Company — dates)</span></label>
+    <textarea id="f_experience"></textarea>
+
+    <label>Attach to a job (optional)</label>
+    <select id="f_job"><option value="">— Talent pool only —</option></select>
+
+    <button id="saveBtn">Save to SkillMatrix</button>
+    <div id="status" class="status"></div>
+  </div>
+
+  <script src="panel.js"></script>
+</body>
+</html>

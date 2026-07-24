@@ -1,0 +1,129 @@
+// backendskillmatrix/extension/src/panel/panel.js
+const $ = (id) => document.getElementById(id);
+function send(type, extra) { return new Promise((r) => chrome.runtime.sendMessage({ type, ...extra }, r)); }
+function setStatus(msg, kind) { const s = $('status'); s.textContent = msg || ''; s.className = 'status' + (kind ? ' ' + kind : ''); }
+
+let current = null; // the parsedData being edited
+let pendingFile = null; // File object when this capture came from a dropped file
+
+function expToLines(exp) {
+  return (exp || []).map((e) => {
+    const head = [e.title, e.company].filter(Boolean).join(' @ ');
+    return e.description ? `${head} — ${e.description}` : head;
+  }).join('\n');
+}
+function linesToExp(text) {
+  return String(text || '').split('\n').map((l) => l.trim()).filter(Boolean).map((line) => {
+    const [headPart, ...rest] = line.split('—');
+    const [title, company] = headPart.split('@').map((s) => s.trim());
+    return { title: title || '', company: company || '', start: '', end: '', description: rest.join('—').trim() };
+  });
+}
+
+function render(p) {
+  current = p;
+  $('sourceBadge').textContent = p.source || '—';
+  $('f_name').value = p.name || '';
+  $('f_email').value = p.email || '';
+  $('f_phone').value = p.phone || '';
+  $('f_location').value = p.location || '';
+  $('f_headline').value = p.headline || '';
+  $('f_skills').value = (p.skills || []).join(', ');
+  $('f_experience').value = expToLines(p.experience);
+  flagMissing();
+}
+function flagMissing() {
+  const name = $('f_name').value.trim();
+  const email = $('f_email').value.trim();
+  const missing = !name && !email;
+  $('f_name').classList.toggle('missing', missing);
+  $('f_email').classList.toggle('missing', missing);
+  return !missing;
+}
+['f_name', 'f_email'].forEach((id) => $(id).addEventListener('input', flagMissing));
+
+function collect() {
+  return {
+    ...current,
+    name: $('f_name').value.trim(),
+    email: $('f_email').value.trim(),
+    phone: $('f_phone').value.trim(),
+    location: $('f_location').value.trim(),
+    headline: $('f_headline').value.trim(),
+    skills: $('f_skills').value.split(',').map((s) => s.trim()).filter(Boolean),
+    experience: linesToExp($('f_experience').value),
+  };
+}
+
+async function loadJobs() {
+  const res = await send('LIST_JOBS');
+  if (!res || !res.ok) return;
+  const sel = $('f_job');
+  for (const job of res.data.jobs || []) {
+    const opt = document.createElement('option');
+    opt.value = job.id; opt.textContent = job.title;
+    sel.appendChild(opt);
+  }
+}
+
+async function save() {
+  if (!flagMissing()) { setStatus('Enter a name or an email first.', 'err'); return; }
+  $('saveBtn').disabled = true;
+  setStatus('Saving…');
+  const parsedData = collect();
+  const jobDescriptionId = $('f_job').value || null;
+  try {
+    let result;
+    if (pendingFile) {
+      // Multipart path: send the file + parsedData JSON string, with the Bearer token.
+      const { data } = await send('GET_TOKEN');
+      const fd = new FormData();
+      fd.append('resume', pendingFile, pendingFile.name);
+      fd.append('source', parsedData.source || 'pdf');
+      fd.append('sourceUrl', parsedData.sourceUrl || '');
+      if (jobDescriptionId) fd.append('jobDescriptionId', jobDescriptionId);
+      fd.append('parsedData', JSON.stringify(parsedData));
+      const res = await fetch(`${data.apiBase}/api/extension/candidates`, {
+        method: 'POST', headers: { Authorization: `Bearer ${data.token}` }, body: fd,
+      });
+      const text = await res.text(); let body; try { body = JSON.parse(text); } catch (_) { body = text; }
+      if (!res.ok) throw new Error((body && (body.error || (body.errors && body.errors.join(', ')))) || `HTTP ${res.status}`);
+      result = body;
+    } else {
+      const res = await send('INGEST', { payload: { source: parsedData.source, sourceUrl: parsedData.sourceUrl, jobDescriptionId, parsedData } });
+      if (!res || !res.ok) throw new Error((res && res.error) || 'Save failed');
+      result = res.data;
+    }
+    setStatus(result.updated ? 'Already in system — updated ✓' : 'Saved ✓', 'ok');
+  } catch (err) {
+    setStatus(err.message || 'Save failed', 'err');
+  } finally {
+    $('saveBtn').disabled = false;
+  }
+}
+$('saveBtn').addEventListener('click', save);
+
+async function init() {
+  const auth = await send('AUTH_STATUS');
+  const loggedIn = auth && auth.ok && auth.data.loggedIn;
+  $('notLoggedIn').classList.toggle('hidden', loggedIn);
+  $('form').classList.toggle('hidden', !loggedIn);
+  if (loggedIn) await loadJobs();
+
+  const res = await send('GET_PENDING');
+  const pending = res && res.ok ? res.data.pending : null;
+  if (pending) {
+    // A dropped file arrives as { __file: true, ... } handled by dropzone via a
+    // separate session key; the scrape path sends parsedData directly.
+    render(pending);
+  } else {
+    setStatus('No capture yet. Click "Save to SkillMatrix" on a profile, or drop a resume file.', '');
+  }
+
+  // Dropped-file handoff: dropzone stores the File-derived parsedData plus a flag.
+  const fileHandoff = await chrome.storage.session.get('smx_pending_file');
+  if (fileHandoff.smx_pending_file) {
+    pendingFile = null; // File objects can't cross storage; re-drop handled in Task 12 via direct panel messaging
+  }
+}
+init();
