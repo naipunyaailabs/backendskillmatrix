@@ -37,6 +37,7 @@ router.use((req, res, next) => {
 
 router.post('/login', controller.login);
 router.get('/jobs', authenticateExtension, controller.listJobs);
+router.post('/resume-extract', authenticateExtension, upload.single('resume'), controller.resumeExtractProxy);
 router.post('/candidates', authenticateExtension, upload.single('resume'), controller.ingest);
 router.get('/candidates', authenticateExtension, controller.listCandidates);
 

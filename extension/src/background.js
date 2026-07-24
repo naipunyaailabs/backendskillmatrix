@@ -60,9 +60,10 @@ const handlers = {
     const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
     const fd = new FormData();
     fd.append('resume', new Blob([bytes], { type: mimetype || 'application/pdf' }), filename || 'resume.pdf');
-    // resumeExtract lives on the skillmatrix-apis service; the backend proxies matching but
-    // not extraction, so call the apis service base if configured, else the backend origin.
-    const res = await fetch(`${base}/resumeExtract`, {
+    // Go through the backend proxy (/api/extension/resume-extract) so a single API
+    // base URL (the backend) covers both extraction and ingest; the proxy forwards
+    // to the skillmatrix-apis extraction service.
+    const res = await fetch(`${base}/api/extension/resume-extract`, {
       method: 'POST', headers: token ? { Authorization: `Bearer ${token}` } : {}, body: fd,
     });
     const data = await res.json().catch(() => ({}));

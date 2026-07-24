@@ -52,6 +52,9 @@ function collect() {
     headline: $('f_headline').value.trim(),
     skills: $('f_skills').value.split(',').map((s) => s.trim()).filter(Boolean),
     experience: linesToExp($('f_experience').value),
+    // rawText is an unused audit fallback in Phase 1; cap it so a large scraped page
+    // can't push the JSON ingest body past the server's default 100 KB limit (-> 413).
+    rawText: (current && current.rawText ? String(current.rawText) : '').slice(0, 4000),
   };
 }
 

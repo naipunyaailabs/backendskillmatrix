@@ -1,11 +1,23 @@
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
+const axios = require('axios');
+const FormData = require('form-data');
 const { User, JobDescription, Resume, Candidate } = require('../models/sequelize');
 const { calculateHash } = require('../utils/hash');
 const { storageService } = require('../utils/storage');
 const { candidateDedupeHash, validateIngestPayload } = require('../utils/candidateIngest');
 
 const JWT_SECRET = process.env.JWT_SECRET;
+
+// The resume-extraction service (skillmatrix-apis) lives on the same origin as the
+// matching service. Reuse RESUME_JD_MATCHING's origin so no new env var is needed.
+function apisExtractUrl() {
+  try {
+    return `${new URL(process.env.RESUME_JD_MATCHING).origin}/extract-resume`;
+  } catch (_) {
+    return 'http://localhost:3001/extract-resume';
+  }
+}
 
 exports.login = async (req, res) => {
   try {
@@ -119,5 +131,24 @@ exports.listCandidates = async (req, res) => {
   } catch (error) {
     console.error('[extension] listCandidates error:', error.message);
     res.status(500).json({ error: 'Failed to fetch candidates' });
+  }
+};
+
+// Proxy a dropped resume file to the skillmatrix-apis extraction endpoint, so the
+// extension can use a single API base URL (the backend) for both ingest and
+// extraction rather than reaching the apis service cross-origin itself.
+exports.resumeExtractProxy = async (req, res) => {
+  try {
+    if (!req.file || !req.file.buffer) {
+      return res.status(400).json({ success: false, error: 'No resume file provided' });
+    }
+    const fd = new FormData();
+    fd.append('resume', req.file.buffer, req.file.originalname || 'resume.pdf');
+    const r = await axios.post(apisExtractUrl(), fd, { headers: fd.getHeaders(), timeout: 120000 });
+    res.status(200).json(r.data);
+  } catch (error) {
+    const detail = error.response?.data?.error || error.message;
+    console.error('[extension] resumeExtractProxy error:', detail);
+    res.status(502).json({ success: false, error: 'Resume extraction failed', details: process.env.NODE_ENV === 'development' ? detail : undefined });
   }
 };
