@@ -120,10 +120,14 @@ async function init() {
     setStatus('No capture yet. Click "Save to SkillMatrix" on a profile, or drop a resume file.', '');
   }
 
-  // Dropped-file handoff: dropzone stores the File-derived parsedData plus a flag.
+  // Dropped-file handoff: the drop-zone stashed the file bytes (base64) under
+  // smx_pending_file. Reconstruct a real File so the multipart save path works.
   const fileHandoff = await chrome.storage.session.get('smx_pending_file');
   if (fileHandoff.smx_pending_file) {
-    pendingFile = null; // File objects can't cross storage; re-drop handled in Task 12 via direct panel messaging
+    const { base64, filename, mimetype } = fileHandoff.smx_pending_file;
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    pendingFile = new File([bytes], filename || 'resume.pdf', { type: mimetype || 'application/pdf' });
+    await chrome.storage.session.remove('smx_pending_file');
   }
 }
 init();

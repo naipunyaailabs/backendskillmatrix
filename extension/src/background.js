@@ -1,4 +1,7 @@
 // backendskillmatrix/extension/src/background.js
+// Root-absolute path so it resolves the same regardless of how the MV3 service
+// worker interprets importScripts relativity (worker location is /src/).
+importScripts('/src/lib/normalize.js'); // provides self.SMX.normalize
 const DEFAULT_API_BASE = 'http://localhost:5000';
 
 async function getApiBase() {
@@ -51,6 +54,27 @@ const handlers = {
     return { pending: smx_pending || null };
   },
   async GET_TOKEN() { return { token: await getToken(), apiBase: await getApiBase() }; },
+  async RESUME_EXTRACT({ base64, filename, mimetype }, sender) {
+    const base = await getApiBase();
+    const token = await getToken();
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    const fd = new FormData();
+    fd.append('resume', new Blob([bytes], { type: mimetype || 'application/pdf' }), filename || 'resume.pdf');
+    // resumeExtract lives on the skillmatrix-apis service; the backend proxies matching but
+    // not extraction, so call the apis service base if configured, else the backend origin.
+    const res = await fetch(`${base}/resumeExtract`, {
+      method: 'POST', headers: token ? { Authorization: `Bearer ${token}` } : {}, body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.success === false) throw new Error((data && data.error) || `extract HTTP ${res.status}`);
+    const ext = (filename || '').toLowerCase().endsWith('.doc') || (filename || '').toLowerCase().endsWith('.docx') ? 'docx' : 'pdf';
+    const parsedData = self.SMX.normalize.resumeDataToParsedData(data.data || data, { source: ext });
+    await chrome.storage.session.set({ smx_pending_file: { base64, filename, mimetype } });
+    await chrome.storage.session.set({ smx_pending: parsedData });
+    const windowId = sender && sender.tab ? sender.tab.windowId : undefined;
+    if (windowId !== undefined && chrome.sidePanel.open) await chrome.sidePanel.open({ windowId });
+    return { parsedData };
+  },
 };
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
