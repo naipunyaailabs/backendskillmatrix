@@ -3,6 +3,9 @@ const router = express.Router();
 const interviewController = require('../controllers/interviewController');
 const { authenticateJWT } = require('../middleware/auth');
 
+// Public: the candidate's interview room page validates its token here (no auth).
+router.get('/interviews/room/:roomToken', interviewController.validateRoom);
+
 router.post('/interviews/schedule', authenticateJWT, interviewController.schedule);
 router.post('/interviews/ensure-by-session', authenticateJWT, interviewController.ensureBySession);
 router.put('/interviews/update-status', authenticateJWT, interviewController.updateStatus);

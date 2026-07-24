@@ -110,85 +110,62 @@ async function scheduleInterview(interviewData) {
   }
 }
 
-// Send interview invite email
+// Send the in-app AI interview room link to the candidate.
+// The previous Meet/Teams/Zoom "Add to Calendar" logic has been retired — the
+// interview runs inside SkillMatrix, so this just delivers the room URL.
 async function sendInterviewInvite(interviewData) {
-  const { candidateEmail, candidateName, platform, date, time, duration, notes, jobTitle } = interviewData;
-  
-  const eventDetails = {
-    title: `Interview - ${jobTitle}`,
-    description: notes || `Interview for ${candidateName}`,
-    startTime: `${date}T${time}:00`,
-    duration: duration,
-    attendee: candidateEmail
-  };
+  const { candidateEmail, candidateName, date, time, notes, jobTitle } = interviewData;
+  const roomLink =
+    interviewData.roomLink ||
+    interviewData.meetingLink ||
+    `${process.env.FRONTEND_URL}/interview`;
 
-  // Generate calendar links based on platform
-  let calendarUrl = '';
-  let platformName = '';
-  
-  switch (platform) {
-    case 'google-meet':
-      calendarUrl = `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(eventDetails.title)}&dates=${eventDetails.startTime}&details=${encodeURIComponent(eventDetails.description)}&add=${candidateEmail}`;
-      platformName = 'Google Meet';
-      break;
-    case 'microsoft-teams':
-      calendarUrl = `https://outlook.office.com/calendar/0/deeplink/compose?to=${candidateEmail}&subject=${encodeURIComponent(eventDetails.title)}&body=${encodeURIComponent(eventDetails.description)}`;
-      platformName = 'Microsoft Teams';
-      break;
-    case 'zoom':
-      calendarUrl = `https://zoom.us/schedule?email=${candidateEmail}&topic=${encodeURIComponent(eventDetails.title)}`;
-      platformName = 'Zoom';
-      break;
-    case 'google-calendar':
-      calendarUrl = `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encodeURIComponent(eventDetails.title)}&dates=${eventDetails.startTime}&details=${encodeURIComponent(eventDetails.description)}&add=${candidateEmail}`;
-      platformName = 'Google Calendar';
-      break;
-  }
+  let whenStr = 'your scheduled time';
+  try {
+    if (date && time) whenStr = new Date(`${date}T${time}:00`).toLocaleString();
+    else if (date) whenStr = new Date(date).toLocaleString();
+  } catch (_) { /* keep default */ }
 
   const mailOptions = {
     from: `"SkillMatrix ATS" <${process.env.SMTP_USER}>`,
     to: candidateEmail,
-    subject: `Interview Invitation - ${jobTitle}`,
+    subject: `AI Interview Invitation - ${jobTitle}`,
     html: `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-        <h2 style="color: #2563eb;">Interview Invitation</h2>
+        <h2 style="color: #4f46e5;">AI Interview Invitation</h2>
         <p>Dear ${candidateName},</p>
-        <p>We are pleased to invite you for an interview for the position of <strong>${jobTitle}</strong>.</p>
-        
+        <p>You're invited to a voice interview for the position of <strong>${jobTitle}</strong>. It's conducted by our AI interviewer and takes place right in your browser — no meeting app needed.</p>
+
         <div style="background-color: #f8fafc; padding: 20px; border-radius: 8px; margin: 20px 0;">
-          <h3 style="color: #1e40af; margin-top: 0;">Interview Details</h3>
-          <p><strong>Date:</strong> ${new Date(`${date}T${time}:00`).toLocaleDateString()}</p>
-          <p><strong>Time:</strong> ${new Date(`${date}T${time}:00`).toLocaleTimeString()}</p>
-          <p><strong>Duration:</strong> ${duration} minutes</p>
-          <p><strong>Platform:</strong> ${platformName}</p>
+          <h3 style="color: #3730a3; margin-top: 0;">Details</h3>
+          <p><strong>Available from:</strong> ${whenStr}</p>
+          <p><strong>What you need:</strong> a laptop/desktop (Chrome or Edge), a quiet room, and microphone access.</p>
           ${notes ? `<p><strong>Notes:</strong> ${notes}</p>` : ''}
         </div>
-        
+
         <div style="text-align: center; margin: 20px 0;">
-          <a href="${calendarUrl}" 
-             style="background-color: #2563eb; color: white; padding: 12px 24px; 
+          <a href="${roomLink}"
+             style="background-color: #4f46e5; color: white; padding: 12px 24px;
                     text-decoration: none; border-radius: 6px; display: inline-block; font-weight: bold;">
-            Add to Calendar
+            Join AI Interview
           </a>
         </div>
-        
-        <p>Please confirm your attendance by replying to this email.</p>
-        <p>If you have any questions, please don't hesitate to contact us.</p>
-        
+        <p style="font-size:12px; color:#6b7280; word-break:break-all;">Or paste this link into your browser: ${roomLink}</p>
+
         <p style="color: #6b7280; font-size: 12px; margin-top: 30px;">
           Best regards,<br>
-          The SkillMatrix ATS Team
+          The SkillMatrix Hiring Team
         </p>
       </div>
     `
   };
 
   try {
-    console.log(`[MAIL] Sending candidate offer email to ${candidateEmail}`);
+    console.log(`[MAIL] Sending AI interview room link to ${candidateEmail}`);
     const result = await transporter.sendMail(mailOptions);
-    console.log('[MAIL] Candidate offer email sent:', result?.messageId || 'OK');
+    console.log('[MAIL] AI interview invite sent:', result?.messageId || 'OK');
   } catch (err) {
-    console.error('[MAIL] Candidate offer send failed:', err?.message || err);
+    console.error('[MAIL] AI interview invite send failed:', err?.message || err);
     throw err;
   }
 }

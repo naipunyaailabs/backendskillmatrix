@@ -2261,6 +2261,10 @@ io.on('connection', (socket) => {
   });
 });
 
+// AI interview realtime transport (in-app voice bot) on the /interview namespace.
+const { registerInterviewSocket } = require('./sockets/interviewSocket');
+registerInterviewSocket(io);
+
 // Emit event on new ApiResponse creation
 const emitApiResponseUpdate = (newResponse) => {
   io.emit('apiResponseUpdated', newResponse);
