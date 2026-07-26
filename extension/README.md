@@ -24,6 +24,9 @@ into SkillMatrix.
 ## Tests
 `cd backendskillmatrix/extension && npm test`
 
+## Manual E2E
+See [E2E-MANUAL.md](E2E-MANUAL.md) for a step-by-step checklist (8 tests covering LinkedIn/Naukri scrape, file drop, dedupe, validation, and backend API).
+
 ## Known limits (Phase 1)
 - Scraper selectors for LinkedIn/Naukri are best-effort and may need updating when
   those sites change their markup (`src/lib/linkedin.js`, `src/lib/naukri.js`).
