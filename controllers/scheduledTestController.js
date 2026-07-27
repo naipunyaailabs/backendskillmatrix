@@ -4,6 +4,7 @@ const { ScheduledTest, AssessmentSession, Resume, JobDescription, TestResult, Vo
 const { calculateHash } = require('../utils/hash');
 const { uploadToS3, storageService } = require('../utils/storage');
 const { transporter } = require('../utils/email');
+const { ensureInterviewForScheduledTest } = require('./interviewController');
 
 const VALID_MCQ_DIFFICULTIES = ['easy', 'medium', 'hard'];
 function normalizeMcqDifficulty(val) {
@@ -17,7 +18,8 @@ exports.scheduleTest = async (req, res, next) => {
     const { candidateName, candidateEmail, scheduledDateTime, resumeId, jobDescriptionId } = req.body;
     const { files } = req;
 
-    // Parse interview mode (MCQ always on; aiBot optional)
+    // Parse interview mode. MCQ and AI Bot are independent toggles — the
+    // recruiter may enable either or both, but at least one is required.
     let interviewMode = { mcq: true, aiBot: false };
     try {
       if (req.body.interviewMode) {
@@ -26,7 +28,11 @@ exports.scheduleTest = async (req, res, next) => {
           : req.body.interviewMode;
       }
     } catch (_) { /* keep default */ }
-    interviewMode.mcq = true; // MCQ is always enabled
+    interviewMode.mcq = !!interviewMode.mcq;
+    interviewMode.aiBot = !!interviewMode.aiBot;
+    if (!interviewMode.mcq && !interviewMode.aiBot) {
+      return res.status(400).json({ success: false, error: 'Select at least one interview mode (MCQ or AI Bot)' });
+    }
 
     // Parse expiry hours (default 48, min 1, max 720)
     let expiryHours = 48;
@@ -101,6 +107,17 @@ exports.scheduleTest = async (req, res, next) => {
       resumeId: resumeDoc.id, jobDescriptionId: jdDoc.id, testLink, token, userId: req.user.id,
       interviewMode, expiryHours,
     });
+
+    // Conversational AI interview: provision the in-app room up front so the
+    // candidate can join it straight from their assessment link.
+    if (interviewMode.aiBot) {
+      try {
+        await ensureInterviewForScheduledTest(scheduledTest, req.user.id);
+        console.log(`[ScheduleTest] Provisioned AI interview room for test ${scheduledTest.id}`);
+      } catch (e) {
+        console.error('[ScheduleTest] Failed to provision AI interview room:', e.message);
+      }
+    }
 
     let questionsGenerated = false;
     try {
@@ -224,9 +241,9 @@ async function generateQuestionsForScheduledTest(scheduledTestId, interviewMode 
       interviewMode.mcq
         ? axios.post(process.env.MCQ_GENERATION_API, formData, { headers: formData.getHeaders(), timeout: 120000 })
         : Promise.resolve(null),
-      interviewMode.aiBot
-        ? axios.post(process.env.VOICE_GENERATION_API, formData, { headers: formData.getHeaders(), timeout: 120000 })
-        : Promise.resolve(null),
+      // Legacy voice-question generation retired: the AI bot interview is now a
+      // live conversation driven by interviewOrchestrator, not pre-baked questions.
+      Promise.resolve(null),
     ]);
 
     if (mcqResponse.status === 'fulfilled' && mcqResponse.value?.data) {
@@ -244,9 +261,20 @@ async function generateQuestionsForScheduledTest(scheduledTestId, interviewMode 
       console.error('[MCQGen] MCQ API call failed:', mcqResponse.reason?.message || mcqResponse.reason);
     }
 
-    if (voiceResponse.status === 'fulfilled' && voiceResponse.value?.data?.voiceQuestions) {
-      session.voiceQuestions = voiceResponse.value.data.voiceQuestions;
-      console.log(`[MCQGen] Stored ${session.voiceQuestions.length} voice questions`);
+    if (voiceResponse.status === 'fulfilled' && voiceResponse.value?.data) {
+      const vd = voiceResponse.value.data;
+      // AI service returns { "POST Response": [ { Questions: { questions: [...] } } ] }.
+      const vq = vd?.['POST Response']?.[0]?.Questions?.questions
+              || vd?.voiceQuestions
+              || null;
+      if (vq && vq.length) {
+        session.voiceQuestions = vq;
+        console.log(`[MCQGen] Stored ${vq.length} voice questions`);
+      } else {
+        console.warn('[MCQGen] Voice API returned no questions. Response shape:', JSON.stringify(vd).slice(0, 300));
+      }
+    } else if (voiceResponse.status === 'rejected') {
+      console.error('[MCQGen] Voice API call failed:', voiceResponse.reason?.message || voiceResponse.reason);
     }
 
     await session.save();
@@ -681,5 +709,38 @@ exports.generateMCQPreview = async (req, res, next) => {
   } catch (error) {
     console.error('[MCQPreview] Error:', error.message);
     res.status(500).json({ success: false, error: 'Failed to generate MCQ preview', details: error.message });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// POST /api/extract-resume-info
+// Proxies an uploaded resume to the AI service's /extract-resume and returns
+// just the candidate identity fields, so the schedule form can auto-fill
+// name & email on manual upload.
+// ---------------------------------------------------------------------------
+exports.extractResumeInfo = async (req, res, next) => {
+  try {
+    const axios = require('axios');
+    const FormData = require('form-data');
+    const file = req.files?.resume?.[0];
+    if (!file) return res.status(400).json({ success: false, error: 'Resume file is required' });
+
+    const base = process.env.RESUME_JD_MATCHING
+      ? new URL(process.env.RESUME_JD_MATCHING).origin
+      : 'http://localhost:3001';
+
+    const form = new FormData();
+    form.append('resume', file.buffer, file.originalname);
+
+    const resp = await axios.post(`${base}/extract-resume`, form, {
+      headers: form.getHeaders(),
+      timeout: 60000,
+    });
+
+    const d = resp.data?.data || resp.data || {};
+    res.json({ success: true, data: { name: d.name || '', email: d.email || '', phone: d.phone || '' } });
+  } catch (error) {
+    console.error('[ExtractResumeInfo] Error:', error.message);
+    res.status(500).json({ success: false, error: 'Failed to extract resume info', details: error.message });
   }
 };

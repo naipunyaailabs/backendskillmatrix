@@ -14,6 +14,30 @@ function roomExpiryFrom(when) {
   return new Date(when.getTime() + expiryHours * 60 * 60 * 1000);
 }
 
+// Idempotently provision the in-app interview room for a scheduled test. Called
+// both by the standalone scheduler and by scheduleTest when aiBot is enabled, so
+// the candidate can join /interview using a token derived from their assessment.
+async function ensureInterviewForScheduledTest(scheduledTest, userId) {
+  const existing = await Interview.findOne({ where: { scheduledTestId: scheduledTest.id } });
+  if (existing) return existing;
+  const when = scheduledTest.scheduledDateTime ? new Date(scheduledTest.scheduledDateTime) : new Date();
+  const roomToken = uuidv4();
+  return Interview.create({
+    scheduledTestId: scheduledTest.id,
+    candidateName: scheduledTest.candidateName,
+    candidateEmail: scheduledTest.candidateEmail,
+    jobTitle: scheduledTest.jobTitle || `Assessment for ${scheduledTest.candidateName}`,
+    interviewDateTime: when,
+    interviewPlatform: 'SkillMatrix AI',
+    meetingLink: buildRoomLink(roomToken),
+    roomToken,
+    roomExpiresAt: roomExpiryFrom(when),
+    status: 'scheduled',
+    scheduledById: userId,
+  });
+}
+exports.ensureInterviewForScheduledTest = ensureInterviewForScheduledTest;
+
 exports.schedule = async (req, res, next) => {
   try {
     const { scheduledTestId, candidateName, candidateEmail, jobTitle, interviewDateTime } = req.body;
