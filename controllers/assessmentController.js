@@ -3,7 +3,8 @@ const FormData = require('form-data');
 const { v4: uuidv4 } = require('uuid');
 const { Readable } = require('stream');
 const { Op } = require('sequelize');
-const { AssessmentSession, TestResult, VoiceAnswer, Recording, Resume, JobDescription, User } = require('../models/sequelize');
+const { AssessmentSession, TestResult, VoiceAnswer, Recording, Resume, JobDescription, User, ScheduledTest, Interview } = require('../models/sequelize');
+const { buildValidationData } = require('./assessmentValidationPayload');
 const { storageService, getS3ReadStream, streamToBuffer, uploadToS3 } = require('../utils/storage');
 const { transporter } = require('../utils/email');
 
@@ -222,14 +223,12 @@ exports.validateAssessment = async (req, res, next) => {
       return res.status(410).json({ valid: false, error: 'Assessment already completed', code: 'ALREADY_COMPLETED' });
     }
 
-    res.json({
-      valid: true,
-      data: {
-        candidateEmail: session.candidateEmail, jobTitle: session.jobTitle,
-        testLink: session.testLink, status: session.status, currentPhase: session.currentPhase,
-        questions: session.questions, voiceQuestions: session.voiceQuestions, sessionId: session.id
-      }
-    });
+    const scheduledTest = await ScheduledTest.findOne({ where: { assessmentSessionId: session.id } });
+    const interview = scheduledTest
+      ? await Interview.findOne({ where: { scheduledTestId: scheduledTest.id } })
+      : null;
+
+    res.json({ valid: true, data: buildValidationData(session, scheduledTest, interview) });
   } catch (error) {
     console.error('Error validating assessment:', error);
     res.status(500).json({ valid: false, error: 'Server error' });
