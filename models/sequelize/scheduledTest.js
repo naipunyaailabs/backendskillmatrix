@@ -23,6 +23,10 @@ module.exports = (sequelize) => {
       reminderSent: { type: DataTypes.BOOLEAN, defaultValue: false },
       activatedAt: { type: DataTypes.DATE },
       completedAt: { type: DataTypes.DATE },
+      // Interview mode flags: { mcq: true, aiBot: false }
+      interviewMode: { type: DataTypes.JSON, defaultValue: { mcq: true, aiBot: false } },
+      // How long (hours) the link stays valid after scheduledDateTime. Default 48h.
+      expiryHours: { type: DataTypes.INTEGER, defaultValue: 48 },
     },
     {
       tableName: 'ScheduledTests',

@@ -9,6 +9,8 @@ const AssessmentSession = require('./assessmentSession')(sequelize);
 const CandidateDecision = require('./candidateDecision')(sequelize);
 const DocumentCollection = require('./documentCollection')(sequelize);
 const Interview = require('./interview')(sequelize);
+const InterviewBotSession = require('./interviewBotSession')(sequelize);
+const InterviewTurn = require('./interviewTurn')(sequelize);
 const JobPost = require('./jobPost')(sequelize);
 const JobPoster = require('./jobPoster')(sequelize);
 const JobPosting = require('./jobPosting')(sequelize);
@@ -103,6 +105,13 @@ CandidateDecision.belongsTo(ScheduledTest, { foreignKey: 'scheduledTestId', as: 
 Interview.belongsTo(User, { foreignKey: 'scheduledById', as: 'scheduledBy' });
 Interview.hasMany(CandidateDecision, { foreignKey: 'interviewId', as: 'interviewCandidateDecisions' });
 CandidateDecision.belongsTo(Interview, { foreignKey: 'interviewId', as: 'interview' });
+
+// ---- Interview bot session / turns (in-app AI voice interview) ----
+Interview.hasMany(InterviewBotSession, { foreignKey: 'interviewId', as: 'botSessions' });
+InterviewBotSession.belongsTo(Interview, { foreignKey: 'interviewId', as: 'interview' });
+Interview.belongsTo(InterviewBotSession, { foreignKey: 'botSessionId', as: 'botSession' });
+InterviewBotSession.hasMany(InterviewTurn, { foreignKey: 'interviewBotSessionId', as: 'turns' });
+InterviewTurn.belongsTo(InterviewBotSession, { foreignKey: 'interviewBotSessionId', as: 'botSession' });
 
 // ---- JobPoster / JobPost / Application ----
 JobPoster.hasMany(JobPost, { foreignKey: 'postedById' });
@@ -208,6 +217,8 @@ module.exports = {
   CandidateDecision,
   DocumentCollection,
   Interview,
+  InterviewBotSession,
+  InterviewTurn,
   JobPost,
   JobPoster,
   JobPosting,

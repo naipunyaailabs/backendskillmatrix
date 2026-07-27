@@ -12,8 +12,33 @@ module.exports = (sequelize) => {
       testResultId: { type: DataTypes.UUID },
       resumeId: { type: DataTypes.UUID },
       jobDescriptionId: { type: DataTypes.UUID },
-      questions: { type: DataTypes.JSON },
-      voiceQuestions: { type: DataTypes.JSON },
+      // NOTE: Sequelize's mssql dialect stores DataTypes.JSON as raw NVARCHAR(MAX)
+      // and does NOT auto-parse it back into an object/array on read (unlike the
+      // postgres/mysql dialects). Without these accessors, a fresh fetch from the
+      // DB returns the JSON-encoded string instead of an array, silently breaking
+      // any .map/.find/.length call on session.questions.
+      questions: {
+        type: DataTypes.JSON,
+        get() {
+          const raw = this.getDataValue('questions');
+          if (Array.isArray(raw)) return raw;
+          if (typeof raw === 'string') {
+            try { const parsed = JSON.parse(raw); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
+          }
+          return raw || [];
+        },
+      },
+      voiceQuestions: {
+        type: DataTypes.JSON,
+        get() {
+          const raw = this.getDataValue('voiceQuestions');
+          if (Array.isArray(raw)) return raw;
+          if (typeof raw === 'string') {
+            try { const parsed = JSON.parse(raw); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
+          }
+          return raw || [];
+        },
+      },
       currentPhase: {
         type: DataTypes.ENUM('mcq', 'voice', 'completed'),
         defaultValue: 'mcq',

@@ -180,3 +180,29 @@ three-terminal setup above is usually easier.
 
 **Questions?** Ping the project owner for the secret values and for access to the
 three GitHub repos. Happy hacking!
+
+---
+
+## AI Voice Interview (in-app bot)
+
+The in-app AI interview replaces the old external-meeting flow. Voice = **Sarvam AI**
+(streaming STT + TTS over WebSocket); brain = **Gemini 3 Flash** via OpenRouter.
+
+### One-time setup
+1. **Env (backend `.env`):** `SARVAM_API_KEY`, `SARVAM_STT_MODEL`, `SARVAM_TTS_MODEL`,
+   `SARVAM_TTS_SPEAKER`, `SARVAM_TTS_LANGUAGE`, `AI_SERVICE_BASE_URL`,
+   `INTERVIEW_MAX_QUESTIONS`, `INTERVIEW_ROOM_EXPIRY_HOURS` (see `.env.example`).
+2. **Env (apis `.env`):** `INTERVIEW_LLM_MODEL=google/gemini-3-flash-preview`.
+3. **DB migration (required):** `node scripts/sync-interview-bot-tables.js`
+   — adds the `Interview` room-link columns and creates `InterviewBotSessions` /
+   `InterviewTurns`. On Azure SQL, verify the `interviewPlatform` / `status` ENUM
+   CHECK constraints accept the new values (`SkillMatrix AI`, `active`, `expired`).
+4. **Verify Sarvam (recommended):** `node scripts/probe-sarvam.js` — logs the real
+   Sarvam WS frames so you can confirm the parsers in `services/sarvam*Service.js`.
+
+### Flow
+- HR opens a scheduled test → **AI Voice Interview** section → picks a time →
+  **Schedule & Email Invite** (`POST /api/interviews/schedule`).
+- Candidate gets an email with `${FRONTEND_URL}/interview/:roomToken`, opens it,
+  does the mic + consent preflight, and talks to the bot.
+- When done, the transcript + summary + rating appear back in the same section.

@@ -269,7 +269,74 @@ const sendOfferLetterWithAttachment = async (candidateEmail, offerData, pdfBuffe
   }
 };
 
+// Send the in-app AI interview room link to the candidate. Replaces the old
+// Meet/Teams/Zoom calendar-invite email — the interview runs inside SkillMatrix.
+const sendAiInterviewInvite = async ({
+  candidateName,
+  candidateEmail,
+  jobTitle,
+  roomLink,
+  interviewDateTime,
+  expiresAt,
+  companyName = 'SkillMatrix',
+}) => {
+  const whenStr = interviewDateTime
+    ? new Date(interviewDateTime).toLocaleString()
+    : 'your scheduled time';
+  const expiryStr = expiresAt ? new Date(expiresAt).toLocaleString() : null;
+
+  const mailOptions = {
+    from: `"${companyName} | AI Interview" <${process.env.SMTP_USER}>`,
+    to: candidateEmail,
+    subject: `Your AI Interview — ${jobTitle}`,
+    html: `
+      <div style="font-family: Arial, sans-serif; background:#f5f7fb; padding:24px;">
+        <div style="max-width:640px; margin:0 auto; background:#ffffff; border:1px solid #e5e7eb; box-shadow:0 10px 24px rgba(0,0,0,0.06); border-radius:10px; overflow:hidden;">
+          <div style="background:linear-gradient(90deg,#4f46e5,#818cf8); padding:18px 22px; color:#fff;">
+            <div style="font-size:18px; font-weight:700;">${companyName}</div>
+            <div style="opacity:0.9; font-size:12px;">AI Interview Invitation</div>
+          </div>
+          <div style="padding:22px; color:#111827;">
+            <p style="margin:0 0 10px 0;">Dear <strong>${candidateName}</strong>,</p>
+            <p style="margin:0 0 12px 0;">You're invited to an interview for the <strong>${jobTitle}</strong> position. This is a voice interview conducted by our AI interviewer, and it takes place <strong>right in your browser</strong> — no download or meeting app needed.</p>
+
+            <div style="background:#f8fafc; border:1px solid #e5e7eb; border-radius:8px; padding:16px; margin:14px 0;">
+              <table style="width:100%; border-collapse:collapse; font-size:14px;">
+                <tr><td style="padding:6px 0; color:#6b7280;">Position</td><td style="padding:6px 0; text-align:right;"><strong>${jobTitle}</strong></td></tr>
+                <tr><td style="padding:6px 0; color:#6b7280;">Available from</td><td style="padding:6px 0; text-align:right;">${whenStr}</td></tr>
+                ${expiryStr ? `<tr><td style="padding:6px 0; color:#6b7280;">Link expires</td><td style="padding:6px 0; text-align:right;">${expiryStr}</td></tr>` : ''}
+              </table>
+            </div>
+
+            <div style="background:#eef2ff; border:1px solid #c7d2fe; border-radius:8px; padding:14px 16px; margin:14px 0;">
+              <div style="font-weight:700; color:#3730a3; margin-bottom:6px;">Before you start</div>
+              <ul style="margin:0; padding-left:18px; font-size:14px; color:#374151;">
+                <li>Use a laptop/desktop with Chrome or Edge.</li>
+                <li>Find a quiet room and allow microphone access when asked.</li>
+                <li>Speak naturally — the AI will ask a question, you answer aloud, and it adapts.</li>
+              </ul>
+            </div>
+
+            <div style="text-align:center; margin: 20px 0 6px;">
+              <a href="${roomLink}" style="background:#4f46e5; color:#fff; padding:12px 26px; border-radius:8px; text-decoration:none; font-weight:700; display:inline-block;">Join AI Interview</a>
+            </div>
+            <p style="font-size:12px; color:#6b7280; text-align:center; word-break:break-all;">Or paste this link into your browser:<br/>${roomLink}</p>
+            <p style="margin-top:18px; font-size:13px; color:#374151;">If you have any questions, just reply to this email.</p>
+            <p style="margin-top:14px;">Best regards,<br/><strong>${companyName} Hiring Team</strong></p>
+          </div>
+        </div>
+      </div>
+    `,
+  };
+
+  console.log(`[MAIL] Sending AI interview room link to ${candidateEmail}`);
+  const result = await transporter.sendMail(mailOptions);
+  console.log('[MAIL] AI interview invite sent:', result?.messageId || 'OK');
+  return result;
+};
+
 module.exports = {
   sendInterviewInvitation,
-  sendOfferLetterWithAttachment
+  sendOfferLetterWithAttachment,
+  sendAiInterviewInvite
 };

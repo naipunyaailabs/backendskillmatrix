@@ -202,11 +202,39 @@ exports.candidateFiltering = async (req, res, next) => {
     const testScores = await TestResult.findAll();
     const sessions = await AssessmentSession.findAll();
 
+    // Batch-fetch Resume and JobDescription metadata (filename) so the Quick
+    // Schedule dropdown can display which stored documents will be reused —
+    // avoids N+1 queries by collecting all IDs first, then a single Op.in query.
+    const resumeIds = [...new Set(responses.map(r => r.resumeId).filter(Boolean))];
+    const jdIds = [...new Set(responses.map(r => r.jobDescriptionId).filter(Boolean))];
+
+    const [resumeDocs, jdDocs] = await Promise.all([
+      resumeIds.length
+        ? Resume.findAll({ where: { id: { [Op.in]: resumeIds } }, attributes: ['id', 'filename', 'title'] })
+        : [],
+      jdIds.length
+        ? JobDescription.findAll({ where: { id: { [Op.in]: jdIds } }, attributes: ['id', 'filename', 'title'] })
+        : [],
+    ]);
+
+    const resumeMetaMap = new Map(resumeDocs.map(r => [r.id, { id: r.id, filename: r.filename, title: r.title }]));
+    const jdMetaMap = new Map(jdDocs.map(jd => [jd.id, { id: jd.id, filename: jd.filename, title: jd.title }]));
+
     const enrichedResponses = responses.map(candidate => {
-      const email = candidate.matchingResult?.[0]?.["Resume Data"]?.email;
+      const plain = candidate.get({ plain: true });
+      const email = plain.matchingResult?.[0]?.["Resume Data"]?.email;
       const testScore = testScores.find(ts => ts.candidateEmail === email);
       const session = sessions.find(s => s.candidateEmail === email);
-      return { ...candidate.get({ plain: true }), source: 'match', testScore: testScore || null, assessmentSession: session || null };
+      // Replace raw UUIDs with enriched objects so the frontend can read
+      // resumeId.filename and jobDescriptionId.filename directly.
+      return {
+        ...plain,
+        source: 'match',
+        testScore: testScore || null,
+        assessmentSession: session || null,
+        resumeId: resumeMetaMap.get(plain.resumeId) || plain.resumeId,
+        jobDescriptionId: jdMetaMap.get(plain.jobDescriptionId) || plain.jobDescriptionId,
+      };
     });
 
     const seenEmails = new Set(
@@ -226,15 +254,34 @@ exports.candidateFiltering = async (req, res, next) => {
 
     const scheduledTests = await ScheduledTest.findAll({ where: { userId: req.user.id }, order: [['createdAt', 'DESC']] });
 
+    // For scheduled-test candidates also enrich resume/JD metadata so they show
+    // filenames in the dropdown just like ApiResponse-sourced candidates.
+    const stResumeIds = [...new Set(scheduledTests.map(st => st.resumeId).filter(Boolean))];
+    const stJdIds = [...new Set(scheduledTests.map(st => st.jobDescriptionId).filter(Boolean))];
+    const newResumeIds = stResumeIds.filter(id => !resumeMetaMap.has(id));
+    const newJdIds = stJdIds.filter(id => !jdMetaMap.has(id));
+
+    if (newResumeIds.length || newJdIds.length) {
+      const [stResumes, stJds] = await Promise.all([
+        newResumeIds.length ? Resume.findAll({ where: { id: { [Op.in]: newResumeIds } }, attributes: ['id', 'filename', 'title'] }) : [],
+        newJdIds.length ? JobDescription.findAll({ where: { id: { [Op.in]: newJdIds } }, attributes: ['id', 'filename', 'title'] }) : [],
+      ]);
+      stResumes.forEach(r => resumeMetaMap.set(r.id, { id: r.id, filename: r.filename, title: r.title }));
+      stJds.forEach(jd => jdMetaMap.set(jd.id, { id: jd.id, filename: jd.filename, title: jd.title }));
+    }
+
     const scheduledCandidates = [];
     for (const st of scheduledTests) {
       const email = (st.candidateEmail || '').toLowerCase();
       if (!email || seenEmails.has(email)) continue;
       seenEmails.add(email);
       const jd = jdMap.get(st.jobDescriptionId);
+      const enrichedResumeId = resumeMetaMap.get(st.resumeId) || st.resumeId || null;
+      const enrichedJdId = jdMetaMap.get(st.jobDescriptionId) || st.jobDescriptionId || null;
       scheduledCandidates.push(makeCandidate('st', st, {
         name: st.candidateName, email: st.candidateEmail, jobTitle: jd ? jd.title : undefined,
-        resumeId: st.resumeId || null, jobDescriptionId: st.jobDescriptionId || null,
+        resumeId: enrichedResumeId,
+        jobDescriptionId: enrichedJdId,
         createdAt: st.createdAt, source: 'scheduled-test',
       }));
     }

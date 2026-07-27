@@ -46,6 +46,7 @@
     "tesseract.js": "^7.0.0",
     "undici": "^7.10.0",
     "uuid": "^11.1.0",
+    "ws": "^8.21.1",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {

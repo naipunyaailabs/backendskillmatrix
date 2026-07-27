@@ -5,11 +5,54 @@ const { calculateHash } = require('../utils/hash');
 const { uploadToS3, storageService } = require('../utils/storage');
 const { transporter } = require('../utils/email');
 
+const VALID_MCQ_DIFFICULTIES = ['easy', 'medium', 'hard'];
+function normalizeMcqDifficulty(val) {
+  const s = String(val || '').toLowerCase();
+  return VALID_MCQ_DIFFICULTIES.includes(s) ? s : 'medium';
+}
+
 exports.scheduleTest = async (req, res, next) => {
   const startTime = Date.now();
   try {
     const { candidateName, candidateEmail, scheduledDateTime, resumeId, jobDescriptionId } = req.body;
     const { files } = req;
+
+    // Parse interview mode (MCQ always on; aiBot optional)
+    let interviewMode = { mcq: true, aiBot: false };
+    try {
+      if (req.body.interviewMode) {
+        interviewMode = typeof req.body.interviewMode === 'string'
+          ? JSON.parse(req.body.interviewMode)
+          : req.body.interviewMode;
+      }
+    } catch (_) { /* keep default */ }
+    interviewMode.mcq = true; // MCQ is always enabled
+
+    // Parse expiry hours (default 48, min 1, max 720)
+    let expiryHours = 48;
+    if (req.body.expiryHours) {
+      const parsed = parseInt(req.body.expiryHours, 10);
+      if (!isNaN(parsed) && parsed >= 1 && parsed <= 720) expiryHours = parsed;
+    }
+
+    // Number of MCQs to generate (default 10, min 1)
+    let mcqCount = 10;
+    if (req.body.mcqCount) {
+      const parsed = parseInt(req.body.mcqCount, 10);
+      if (!isNaN(parsed) && parsed >= 1) mcqCount = parsed;
+    }
+    const mcqDifficulty = normalizeMcqDifficulty(req.body.difficulty);
+
+    // If the caller already generated/edited a question set (from /generate-mcq-preview),
+    // use it as-is instead of calling the LLM again — otherwise scheduling would silently
+    // discard whatever the user previewed/edited and produce a different set.
+    let preGeneratedQuestions = null;
+    if (req.body.questions) {
+      try {
+        const parsed = typeof req.body.questions === 'string' ? JSON.parse(req.body.questions) : req.body.questions;
+        if (Array.isArray(parsed) && parsed.length > 0) preGeneratedQuestions = parsed;
+      } catch (_) { /* fall back to generating fresh */ }
+    }
 
     if (!candidateName || !candidateEmail || !scheduledDateTime || !(files?.resume || resumeId) || !(files?.job_description || jobDescriptionId)) {
       return res.status(400).json({ error: 'Required: candidateName, candidateEmail, scheduledDateTime, and resume + job description' });
@@ -18,7 +61,7 @@ exports.scheduleTest = async (req, res, next) => {
     const scheduledTime = new Date(scheduledDateTime);
     if (scheduledTime <= new Date()) return res.status(400).json({ error: 'Scheduled time must be in the future' });
 
-    const expiresAt = new Date(scheduledTime.getTime() + 2 * 24 * 60 * 60 * 1000);
+    const expiresAt = new Date(scheduledTime.getTime() + expiryHours * 60 * 60 * 1000);
 
     let resumeDoc;
     if (resumeId) {
@@ -55,15 +98,23 @@ exports.scheduleTest = async (req, res, next) => {
 
     const scheduledTest = await ScheduledTest.create({
       candidateName, candidateEmail, scheduledDateTime: scheduledTime, expiresAt,
-      resumeId: resumeDoc.id, jobDescriptionId: jdDoc.id, testLink, token, userId: req.user.id
+      resumeId: resumeDoc.id, jobDescriptionId: jdDoc.id, testLink, token, userId: req.user.id,
+      interviewMode, expiryHours,
     });
 
     let questionsGenerated = false;
     try {
-      await generateQuestionsForScheduledTest(scheduledTest.id);
-      questionsGenerated = true;
+      if (preGeneratedQuestions) {
+        await storePreGeneratedQuestions(scheduledTest, preGeneratedQuestions);
+        questionsGenerated = true;
+        console.log(`[ScheduleTest] Used ${preGeneratedQuestions.length} pre-generated/edited questions for test ${scheduledTest.id}`);
+      } else {
+        await generateQuestionsForScheduledTest(scheduledTest.id, interviewMode, mcqCount, mcqDifficulty);
+        questionsGenerated = true;
+        console.log(`[ScheduleTest] MCQs generated successfully for test ${scheduledTest.id}`);
+      }
     } catch (error) {
-      console.error('Question generation failed:', error.message);
+      console.error('[ScheduleTest] Question generation failed:', error.message);
     }
 
     let emailSent = false;
@@ -79,9 +130,15 @@ exports.scheduleTest = async (req, res, next) => {
       await scheduledTest.save();
     }
 
+    const processingTime = `${((Date.now() - startTime) / 1000).toFixed(1)}s`;
     res.status(201).json({
       success: true, message: 'Test scheduled successfully',
-      data: { scheduledTestId: scheduledTest.id, candidateName, candidateEmail, scheduledDateTime: scheduledTime, expiresAt, testLink, status: 'scheduled' }
+      data: {
+        scheduledTestId: scheduledTest.id, candidateName, candidateEmail,
+        scheduledDateTime: scheduledTime, expiresAt, testLink, status: 'scheduled',
+        interviewMode, expiryHours,
+        processing: { questionsGenerated, emailSent, processingTime },
+      }
     });
   } catch (error) {
     console.error('Schedule test failed:', error);
@@ -89,7 +146,30 @@ exports.scheduleTest = async (req, res, next) => {
   }
 };
 
-async function generateQuestionsForScheduledTest(scheduledTestId) {
+// Stores a question set the caller already generated/edited (e.g. via
+// /generate-mcq-preview + in-modal edits) directly onto the assessment session,
+// without calling the LLM again.
+async function storePreGeneratedQuestions(scheduledTest, questions) {
+  let session = scheduledTest.assessmentSessionId
+    ? await AssessmentSession.findByPk(scheduledTest.assessmentSessionId)
+    : null;
+
+  if (!session) {
+    session = await AssessmentSession.create({
+      userId: scheduledTest.userId, candidateEmail: scheduledTest.candidateEmail,
+      jobTitle: `Assessment for ${scheduledTest.candidateName}`,
+      testLink: scheduledTest.testLink, status: 'pending',
+      resumeId: scheduledTest.resumeId, jobDescriptionId: scheduledTest.jobDescriptionId
+    });
+    scheduledTest.assessmentSessionId = session.id;
+    await scheduledTest.save();
+  }
+
+  session.questions = questions;
+  await session.save();
+}
+
+async function generateQuestionsForScheduledTest(scheduledTestId, interviewMode = { mcq: true, aiBot: false }, mcqCount = 10, mcqDifficulty = 'medium') {
   const scheduledTest = await ScheduledTest.findByPk(scheduledTestId);
   if (!scheduledTest) return;
 
@@ -119,10 +199,11 @@ async function generateQuestionsForScheduledTest(scheduledTestId) {
     ]);
 
     if (!resume || !jd) {
-      console.warn('Resume or JD not found for question generation');
+      console.warn('[MCQGen] Resume or JD not found for question generation');
       return;
     }
 
+    console.log(`[MCQGen] Fetching files from storage — resume: ${resume.s3Key}, jd: ${jd.s3Key}`);
     const resumeUrl = await storageService.getSignedViewUrl(resume.s3Key);
     const jdUrl = await storageService.getSignedViewUrl(jd.s3Key);
 
@@ -134,22 +215,44 @@ async function generateQuestionsForScheduledTest(scheduledTestId) {
     const formData = new FormData();
     formData.append('resume', Buffer.from(resumeResp.data), resume.filename);
     formData.append('job_description', Buffer.from(jdResp.data), jd.filename);
+    formData.append('count', String(mcqCount));
+    formData.append('difficulty', mcqDifficulty);
+
+    console.log(`[MCQGen] Calling MCQ API (${process.env.MCQ_GENERATION_API}) with count=${mcqCount}, difficulty=${mcqDifficulty}`);
 
     const [mcqResponse, voiceResponse] = await Promise.allSettled([
-      axios.post(process.env.MCQ_GENERATION_API, formData, { headers: formData.getHeaders(), timeout: 120000 }),
-      axios.post(process.env.VOICE_GENERATION_API, formData, { headers: formData.getHeaders(), timeout: 120000 })
+      interviewMode.mcq
+        ? axios.post(process.env.MCQ_GENERATION_API, formData, { headers: formData.getHeaders(), timeout: 120000 })
+        : Promise.resolve(null),
+      interviewMode.aiBot
+        ? axios.post(process.env.VOICE_GENERATION_API, formData, { headers: formData.getHeaders(), timeout: 120000 })
+        : Promise.resolve(null),
     ]);
 
-    if (mcqResponse.status === 'fulfilled' && mcqResponse.value.data?.questions) {
-      session.questions = mcqResponse.value.data.questions;
+    if (mcqResponse.status === 'fulfilled' && mcqResponse.value?.data) {
+      const d = mcqResponse.value.data;
+      const qs = d?.['POST Response']?.[0]?.['MCQ with answers']?.questions
+               || d?.questions
+               || null;
+      if (qs) {
+        session.questions = qs;
+        console.log(`[MCQGen] Stored ${qs.length} MCQ questions`);
+      } else {
+        console.warn('[MCQGen] MCQ API returned no questions. Response shape:', JSON.stringify(d).slice(0, 300));
+      }
+    } else if (mcqResponse.status === 'rejected') {
+      console.error('[MCQGen] MCQ API call failed:', mcqResponse.reason?.message || mcqResponse.reason);
     }
-    if (voiceResponse.status === 'fulfilled' && voiceResponse.value.data?.voiceQuestions) {
+
+    if (voiceResponse.status === 'fulfilled' && voiceResponse.value?.data?.voiceQuestions) {
       session.voiceQuestions = voiceResponse.value.data.voiceQuestions;
+      console.log(`[MCQGen] Stored ${session.voiceQuestions.length} voice questions`);
     }
 
     await session.save();
   } catch (error) {
-    console.error('Error generating questions:', error.message);
+    console.error('[MCQGen] Error generating questions:', error.message);
+    throw error; // re-throw so caller knows it failed
   }
 }
 
@@ -380,5 +483,203 @@ exports.getDetails = async (req, res, next) => {
   } catch (error) {
     console.error('Error:', error);
     res.status(500).json({ error: 'Failed' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// GET /api/scheduled-tests/:id/preview-mcq
+// Returns the stored MCQ questions for a scheduled test so the HR user can
+// preview them before the candidate takes the assessment.
+// ---------------------------------------------------------------------------
+exports.previewMCQ = async (req, res, next) => {
+  try {
+    const test = await ScheduledTest.findOne({ where: { id: req.params.id, userId: req.user.id } });
+    if (!test) return res.status(404).json({ success: false, error: 'Scheduled test not found' });
+
+    if (!test.assessmentSessionId) {
+      return res.status(404).json({ success: false, error: 'Questions not generated yet for this test' });
+    }
+
+    const session = await AssessmentSession.findByPk(test.assessmentSessionId);
+    if (!session) return res.status(404).json({ success: false, error: 'Assessment session not found' });
+
+    const questions = session.questions || [];
+    if (!questions.length) {
+      return res.status(404).json({ success: false, error: 'No MCQ questions found. They may still be generating.' });
+    }
+
+    res.json({ success: true, data: { questions, totalCount: questions.length, candidateName: test.candidateName } });
+  } catch (error) {
+    console.error('previewMCQ error:', error);
+    res.status(500).json({ success: false, error: 'Failed to fetch MCQ preview' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// POST /api/scheduled-tests/:id/regenerate-mcq
+// Re-generates MCQ questions (e.g. if the user changes the count).
+// Accepts { mcqCount } in JSON body.
+// ---------------------------------------------------------------------------
+exports.regenerateMCQ = async (req, res, next) => {
+  try {
+    const test = await ScheduledTest.findOne({ where: { id: req.params.id, userId: req.user.id } });
+    if (!test) return res.status(404).json({ success: false, error: 'Scheduled test not found' });
+
+    let mcqCount = 10;
+    if (req.body.mcqCount) {
+      const parsed = parseInt(req.body.mcqCount, 10);
+      if (!isNaN(parsed) && parsed >= 1) mcqCount = parsed;
+    }
+    const mcqDifficulty = normalizeMcqDifficulty(req.body.difficulty);
+
+    const interviewMode = test.interviewMode || { mcq: true, aiBot: false };
+    interviewMode.mcq = true;
+
+    await generateQuestionsForScheduledTest(test.id, interviewMode, mcqCount, mcqDifficulty);
+
+    // Return the freshly stored questions
+    const session = test.assessmentSessionId
+      ? await AssessmentSession.findByPk(test.assessmentSessionId)
+      : null;
+
+    const questions = session?.questions || [];
+    res.json({ success: true, data: { questions, totalCount: questions.length } });
+  } catch (error) {
+    console.error('regenerateMCQ error:', error);
+    res.status(500).json({ success: false, error: 'Failed to regenerate MCQs' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// PUT /api/scheduled-tests/:id/questions
+// Overwrites the stored MCQ set with a manually-edited version from the
+// preview modal (question text / options / correct answer / explanation).
+// Accepts { questions: [...] } — the full, edited question array.
+// ---------------------------------------------------------------------------
+exports.updateMCQQuestions = async (req, res, next) => {
+  try {
+    const test = await ScheduledTest.findOne({ where: { id: req.params.id, userId: req.user.id } });
+    if (!test) return res.status(404).json({ success: false, error: 'Scheduled test not found' });
+
+    const questions = req.body.questions;
+    if (!Array.isArray(questions) || questions.length === 0) {
+      return res.status(400).json({ success: false, error: 'questions must be a non-empty array' });
+    }
+    for (const q of questions) {
+      if (!q || typeof q.question !== 'string' || !q.question.trim()
+        || !Array.isArray(q.options) || q.options.length !== 4
+        || q.options.some((o) => typeof o !== 'string' || !o.trim())
+        || typeof (q.correctAnswer ?? q.answer) !== 'string'
+        || !q.options.includes(q.correctAnswer ?? q.answer)) {
+        return res.status(400).json({ success: false, error: 'Each question needs text, exactly 4 non-empty options, and a correctAnswer matching one of the options' });
+      }
+    }
+
+    if (!test.assessmentSessionId) {
+      return res.status(404).json({ success: false, error: 'Questions not generated yet for this test' });
+    }
+    const session = await AssessmentSession.findByPk(test.assessmentSessionId);
+    if (!session) return res.status(404).json({ success: false, error: 'Assessment session not found' });
+
+    session.questions = questions;
+    await session.save();
+
+    res.json({ success: true, data: { questions, totalCount: questions.length } });
+  } catch (error) {
+    console.error('updateMCQQuestions error:', error);
+    res.status(500).json({ success: false, error: 'Failed to update MCQ questions' });
+  }
+};
+
+// ---------------------------------------------------------------------------
+// POST /api/generate-mcq-preview
+// Generates MCQ questions from resume + JD on the fly (no scheduling).
+// Accepts multipart: resume file OR resumeId, job_description file OR jobDescriptionId, count.
+// Returns questions array immediately for preview.
+// ---------------------------------------------------------------------------
+exports.generateMCQPreview = async (req, res, next) => {
+  try {
+    const axios = require('axios');
+    const FormData = require('form-data');
+    const { storageService } = require('../utils/storage');
+    const { files } = req;
+
+    let mcqCount = 10;
+    if (req.body.mcqCount) {
+      const parsed = parseInt(req.body.mcqCount, 10);
+      if (!isNaN(parsed) && parsed >= 1) mcqCount = parsed;
+    }
+    const mcqDifficulty = normalizeMcqDifficulty(req.body.difficulty);
+
+    let resumeBuffer, jdBuffer, resumeFilename, jdFilename;
+
+    // --- Resume source ---
+    if (req.body.resumeId) {
+      const resumeDoc = await Resume.findByPk(req.body.resumeId);
+      if (!resumeDoc) return res.status(404).json({ success: false, error: 'Resume not found' });
+      const url = await storageService.getSignedViewUrl(resumeDoc.s3Key);
+      try {
+        const resp = await axios.get(url, { responseType: 'arraybuffer' });
+        resumeBuffer = Buffer.from(resp.data);
+      } catch (dlErr) {
+        if (dlErr.response?.status === 404) {
+          return res.status(404).json({ success: false, error: `Resume file "${resumeDoc.filename}" is missing from storage — please re-upload it for this candidate.` });
+        }
+        throw dlErr;
+      }
+      resumeFilename = resumeDoc.filename;
+    } else if (files?.resume?.[0]) {
+      resumeBuffer = files.resume[0].buffer;
+      resumeFilename = files.resume[0].originalname;
+    } else {
+      return res.status(400).json({ success: false, error: 'Provide resume file or resumeId' });
+    }
+
+    // --- JD source ---
+    if (req.body.jobDescriptionId) {
+      const jdDoc = await JobDescription.findByPk(req.body.jobDescriptionId);
+      if (!jdDoc) return res.status(404).json({ success: false, error: 'Job description not found' });
+      const url = await storageService.getSignedViewUrl(jdDoc.s3Key);
+      try {
+        const resp = await axios.get(url, { responseType: 'arraybuffer' });
+        jdBuffer = Buffer.from(resp.data);
+      } catch (dlErr) {
+        if (dlErr.response?.status === 404) {
+          return res.status(404).json({ success: false, error: `Job description file "${jdDoc.filename}" is missing from storage — please re-upload it for this candidate.` });
+        }
+        throw dlErr;
+      }
+      jdFilename = jdDoc.filename;
+    } else if (files?.job_description?.[0]) {
+      jdBuffer = files.job_description[0].buffer;
+      jdFilename = files.job_description[0].originalname;
+    } else {
+      return res.status(400).json({ success: false, error: 'Provide job_description file or jobDescriptionId' });
+    }
+
+    // --- Call AI service ---
+    const formData = new FormData();
+    formData.append('resume', resumeBuffer, resumeFilename);
+    formData.append('job_description', jdBuffer, jdFilename);
+    formData.append('count', String(mcqCount));
+    formData.append('difficulty', mcqDifficulty);
+
+    console.log(`[MCQPreview] Calling MCQ API with count=${mcqCount}, difficulty=${mcqDifficulty}`);
+    const mcqResp = await axios.post(
+      process.env.MCQ_GENERATION_API,
+      formData,
+      { headers: formData.getHeaders(), timeout: 120000 }
+    );
+
+    const d = mcqResp.data;
+    const questions = d?.['POST Response']?.[0]?.['MCQ with answers']?.questions
+                   || d?.questions
+                   || [];
+
+    console.log(`[MCQPreview] Generated ${questions.length} questions`);
+    res.json({ success: true, data: { questions, totalCount: questions.length } });
+  } catch (error) {
+    console.error('[MCQPreview] Error:', error.message);
+    res.status(500).json({ success: false, error: 'Failed to generate MCQ preview', details: error.message });
   }
 };
