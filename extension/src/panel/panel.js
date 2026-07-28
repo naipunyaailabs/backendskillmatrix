@@ -106,6 +106,20 @@ async function save() {
 }
 $('saveBtn').addEventListener('click', save);
 
+// Dropped-file handoff: the drop-zone stashed the file bytes (base64) under
+// smx_pending_file. Reconstruct a real File so the multipart save path works.
+async function loadFileHandoff() {
+  const fileHandoff = await chrome.storage.session.get('smx_pending_file');
+  if (fileHandoff.smx_pending_file) {
+    const { base64, filename, mimetype } = fileHandoff.smx_pending_file;
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    pendingFile = new File([bytes], filename || 'resume.pdf', { type: mimetype || 'application/pdf' });
+    await chrome.storage.session.remove('smx_pending_file');
+  } else {
+    pendingFile = null;
+  }
+}
+
 async function init() {
   const auth = await send('AUTH_STATUS');
   const loggedIn = auth && auth.ok && auth.data.loggedIn;
@@ -124,14 +138,16 @@ async function init() {
     setStatus('No capture yet. Click "Save to SkillMatrix" on a profile, or drop a resume file.', '');
   }
 
-  // Dropped-file handoff: the drop-zone stashed the file bytes (base64) under
-  // smx_pending_file. Reconstruct a real File so the multipart save path works.
-  const fileHandoff = await chrome.storage.session.get('smx_pending_file');
-  if (fileHandoff.smx_pending_file) {
-    const { base64, filename, mimetype } = fileHandoff.smx_pending_file;
-    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-    pendingFile = new File([bytes], filename || 'resume.pdf', { type: mimetype || 'application/pdf' });
-    await chrome.storage.session.remove('smx_pending_file');
-  }
+  await loadFileHandoff();
 }
 init();
+
+// Chrome doesn't reload the side panel document on a repeat sidePanel.open()
+// call when it's already open (e.g. pinned) -- without this listener, a second
+// capture while the panel is open never appears until it's closed and reopened.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'session' || !changes.smx_pending || !changes.smx_pending.newValue) return;
+  render(changes.smx_pending.newValue);
+  setStatus('', '');
+  loadFileHandoff();
+});

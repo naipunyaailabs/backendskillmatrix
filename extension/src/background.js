@@ -54,6 +54,42 @@ const handlers = {
     return { pending: smx_pending || null };
   },
   async GET_TOKEN() { return { token: await getToken(), apiBase: await getApiBase() }; },
+  // LinkedIn's main profile page truncates the Skills section and hides
+  // email/phone behind the "Contact info" overlay. Automating a hidden fetch
+  // of those subpages (background tab, unfocused off-screen window) or a
+  // programmatic click+read consistently got a stripped-down shell / raced
+  // the overlay -- that matches anti-automation detection, not a fixable
+  // timing issue. So enrichment deliberately requires a real page visit: the
+  // recruiter navigates to /details/skills/ or the Contact info overlay
+  // themselves and clicks the capture button there, and this merges the
+  // patch (skills / email / phone) into whatever capture is already pending
+  // for that same profile.
+  async MERGE_LINKEDIN_CAPTURE({ url, patch, fallbackParsedData }, sender) {
+    const p = patch || {};
+    const slugOf = (u) => {
+      try { const m = new URL(u).pathname.match(/^\/in\/([^/]+)/); return m ? m[1] : null; } catch (_) { return null; }
+    };
+    const slug = slugOf(url);
+    const { smx_pending } = await chrome.storage.session.get('smx_pending');
+    if (smx_pending && slug && slug === slugOf(smx_pending.sourceUrl)) {
+      const next = { ...smx_pending };
+      const fields = [];
+      if (Array.isArray(p.skills) && p.skills.length) {
+        next.skills = Array.from(new Set([...(smx_pending.skills || []), ...p.skills]));
+        fields.push(`${next.skills.length} skills`);
+      }
+      if (p.email) { next.email = p.email; fields.push('email'); }
+      if (p.phone) { next.phone = p.phone; fields.push('phone'); }
+      await chrome.storage.session.set({ smx_pending: next });
+      return { merged: true, fields };
+    }
+    // No matching capture pending (e.g. the recruiter visited the subpage
+    // first) -- open a fresh review with what this page alone offers.
+    await chrome.storage.session.set({ smx_pending: fallbackParsedData });
+    const windowId = sender && sender.tab ? sender.tab.windowId : undefined;
+    if (windowId !== undefined && chrome.sidePanel.open) await chrome.sidePanel.open({ windowId });
+    return { merged: false, fields: [] };
+  },
   async RESUME_EXTRACT({ base64, filename, mimetype }, sender) {
     const base = await getApiBase();
     const token = await getToken();

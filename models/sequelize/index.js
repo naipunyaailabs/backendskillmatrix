@@ -25,6 +25,7 @@ const ScheduledTest = require('./scheduledTest')(sequelize);
 const TestResult = require('./testResult')(sequelize);
 const VoiceAnswer = require('./voiceAnswer')(sequelize);
 const Candidate = require('./candidate')(sequelize);
+const CandidateIdentity = require('./candidateIdentity')(sequelize);
 
 // ---- User (parent of most entities) ----
 User.hasMany(Resume, { foreignKey: 'userId' });
@@ -214,6 +215,7 @@ module.exports = {
   Application,
   AssessmentSession,
   Candidate,
+  CandidateIdentity,
   CandidateDecision,
   DocumentCollection,
   Interview,

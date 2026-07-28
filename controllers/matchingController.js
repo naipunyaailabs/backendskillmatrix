@@ -6,6 +6,7 @@ const { calculateHash } = require('../utils/hash');
 const { storageService } = require('../utils/storage');
 const { handleAutomaticJobPosting, postExternalChannels } = require('../services/externalJobPostingService');
 const sendConsentEmail = require('../services/sendConsentMail');
+const { resolveForUser } = require('../services/identityService');
 
 let io;
 
@@ -314,7 +315,13 @@ exports.candidateFiltering = async (req, res, next) => {
       }
     }
 
-    res.status(200).json([...enrichedResponses, ...scheduledCandidates, ...applicationCandidates]);
+    const allCandidates = [...enrichedResponses, ...scheduledCandidates, ...applicationCandidates];
+    const identityMap = await resolveForUser(req.user.id).catch(() => new Map());
+    allCandidates.forEach((c) => {
+      const email = (c.matchingResult?.[0]?.["Resume Data"]?.email || '').toLowerCase();
+      c.canonicalId = identityMap.get(email)?.canonicalId || `email:${email}`;
+    });
+    res.status(200).json(allCandidates);
   } catch (error) {
     console.error('Candidate filtering error:', error.message);
     res.status(500).json({ error: 'Failed to fetch candidate filtering data.' });

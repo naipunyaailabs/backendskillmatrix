@@ -138,16 +138,32 @@ const defaultTemplates = {
   }
 };
 
+// The OfferTemplates table only has columns id / userId / name / data (JSON).
+// Email templates need subject + content, so they live inside `data`. This
+// helper flattens them back to top-level (and re-adds the Mongo-style `_id`
+// alias the frontend still reads) so every consumer — the Email Templates page
+// and the document-collection email sender — sees `.subject` / `.content`.
+function flattenTemplate(instance) {
+  if (!instance) return instance;
+  const plain = typeof instance.get === 'function' ? instance.get({ plain: true }) : { ...instance };
+  const data = plain.data && typeof plain.data === 'object' ? plain.data : {};
+  return {
+    ...plain,
+    _id: plain.id,
+    subject: data.subject ?? plain.subject ?? '',
+    content: data.content ?? plain.content ?? '',
+    isDefault: data.isDefault ?? false,
+  };
+}
+
 async function initializeUserTemplates(userId) {
   try {
     const existingCount = await SqlModels.OfferTemplate.count({ where: { userId } });
     if (existingCount === 0) {
       const templatesToCreate = Object.entries(defaultTemplates).map(([key, template]) => ({
         name: template.name,
-        subject: template.subject,
-        content: template.content,
         userId,
-        isDefault: true
+        data: { subject: template.subject, content: template.content, isDefault: true, key },
       }));
       await SqlModels.OfferTemplate.bulkCreate(templatesToCreate);
     }
@@ -163,7 +179,7 @@ async function getUserTemplates(userId) {
       where: { userId },
       order: [['createdAt', 'DESC']]
     });
-    return templates;
+    return templates.map(flattenTemplate);
   } catch (error) {
     console.error('Error fetching user templates:', error);
     throw error;
@@ -173,7 +189,7 @@ async function getUserTemplates(userId) {
 async function getTemplateById(templateId, userId) {
   try {
     const template = await SqlModels.OfferTemplate.findOne({ where: { id: templateId, userId } });
-    return template;
+    return flattenTemplate(template);
   } catch (error) {
     console.error('Error fetching template:', error);
     throw error;
@@ -182,8 +198,19 @@ async function getTemplateById(templateId, userId) {
 
 async function createTemplate(templateData, userId) {
   try {
-    const template = await SqlModels.OfferTemplate.create({ ...templateData, userId });
-    return template;
+    // userId may arrive as the 2nd arg or folded into templateData (both call
+    // sites exist). Resolve it explicitly — previously `{ ...templateData, userId }`
+    // let an undefined 2nd arg clobber templateData.userId, so the insert hit
+    // NOT NULL on OfferTemplates.userId and every save failed.
+    const resolvedUserId = userId || templateData.userId;
+    const { name, subject, content } = templateData;
+    const existingData = templateData.data && typeof templateData.data === 'object' ? templateData.data : {};
+    const template = await SqlModels.OfferTemplate.create({
+      userId: resolvedUserId,
+      name,
+      data: { ...existingData, subject, content },
+    });
+    return flattenTemplate(template);
   } catch (error) {
     console.error('Error creating template:', error);
     throw error;
@@ -194,9 +221,16 @@ async function updateTemplate(templateId, templateData, userId) {
   try {
     const template = await SqlModels.OfferTemplate.findOne({ where: { id: templateId, userId } });
     if (template) {
-      await template.update({ ...templateData, updatedAt: new Date() });
+      const { name, subject, content } = templateData;
+      const existingData = template.data && typeof template.data === 'object' ? template.data : {};
+      const newData = { ...existingData };
+      if (subject !== undefined) newData.subject = subject;
+      if (content !== undefined) newData.content = content;
+      const patch = { data: newData, updatedAt: new Date() };
+      if (name !== undefined) patch.name = name;
+      await template.update(patch);
     }
-    return template;
+    return flattenTemplate(template);
   } catch (error) {
     console.error('Error updating template:', error);
     throw error;

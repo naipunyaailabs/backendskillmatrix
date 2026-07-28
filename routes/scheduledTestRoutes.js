@@ -8,6 +8,7 @@ const upload = multer({ storage: multer.memoryStorage() });
 
 router.post('/schedule-test', authenticateJWT, upload.fields([{ name: 'resume' }, { name: 'job_description' }]), scheduledTestController.scheduleTest);
 router.post('/generate-mcq-preview', authenticateJWT, upload.fields([{ name: 'resume' }, { name: 'job_description' }]), scheduledTestController.generateMCQPreview);
+router.post('/extract-resume-info', authenticateJWT, upload.fields([{ name: 'resume' }]), scheduledTestController.extractResumeInfo);
 router.get('/scheduled-tests', authenticateJWT, scheduledTestController.list);
 router.get('/scheduled-tests/:id', authenticateJWT, scheduledTestController.getById);
 router.get('/scheduled-tests/:id/details', authenticateJWT, scheduledTestController.getDetails);

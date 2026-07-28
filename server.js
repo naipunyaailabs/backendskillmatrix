@@ -114,6 +114,7 @@ app.use('/api', matchingRoutes);
 app.use('/api', reportRoutes);
 app.use('/api', interviewRoutes);
 app.use('/api', decisionRoutes);
+app.use('/api', require('./routes/identityRoutes'));
 app.use('/api', analyticsRoutes);
 app.use('/api/extension', require('./routes/extensionRoutes'));
 
@@ -1264,6 +1265,21 @@ app.post('/api/schedule-test', authenticateJWT, upload.fields([{ name: 'resume' 
     if (scheduledTime <= now) {
       console.error('❌ Validation failed: Scheduled time is in the past');
       return res.status(400).json({ error: 'Scheduled time must be in the future' });
+    }
+
+    // Duplicate-candidate guard: warn if this email already matches an existing
+    // candidate identity for this recruiter, unless they confirmed to proceed.
+    if (String(req.body.confirmedDuplicate) !== 'true') {
+      try {
+        const { resolveForUser } = require('./services/identityService');
+        const { normalizeEmail } = require('./utils/candidateIdentity');
+        const idMap = await resolveForUser(req.user.id);
+        const norm = normalizeEmail(candidateEmail);
+        const hit = [...idMap.entries()].find(([raw]) => normalizeEmail(raw) === norm);
+        if (hit) {
+          return res.status(200).json({ duplicateWarning: { displayName: hit[1].displayName, matchedEmail: hit[0] } });
+        }
+      } catch (e) { /* non-fatal: skip the guard if the resolver errors */ }
     }
 
     console.log('✅ Input validation passed:', {
@@ -7273,10 +7289,7 @@ app.post('/api/document-collection/templates', authenticateJWT, async (req, res)
     const { createTemplate } = require('./services/documentTemplateService');
     const templateData = req.body;
 
-    // Add user ID to template data
-    templateData.userId = req.user.id;
-
-    const template = await createTemplate(templateData);
+    const template = await createTemplate(templateData, req.user.id);
 
     res.status(201).json({
       success: true,
