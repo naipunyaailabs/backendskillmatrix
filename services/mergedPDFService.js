@@ -23,7 +23,13 @@ async function downloadPDFFromS3(s3Key) {
   }
 }
 
-async function mergePDFs(resumeBuffer, reportBuffer, metadata) {
+// Builds the candidate pack the hiring manager receives: CV + assessment report
+// + the job description they are being measured against (client item 8).
+//
+// jdBuffer is optional — a JD that is missing or unreadable must degrade to the
+// original two-document pack rather than failing the whole merge, since the pack
+// is still useful without it.
+async function mergePDFs(resumeBuffer, reportBuffer, metadata, jdBuffer = null) {
   try {
     console.log('🔄 [MERGED PDF] Starting PDF merge process...');
     const mergedPdf = await PDFDocument.create();
@@ -45,6 +51,19 @@ async function mergePDFs(resumeBuffer, reportBuffer, metadata) {
     reportPages.forEach((page) => mergedPdf.addPage(page));
     console.log(`✅ [MERGED PDF] Added ${reportPages.length} report pages`);
 
+    if (jdBuffer) {
+      try {
+        console.log('📋 [MERGED PDF] Loading job description PDF...');
+        const jdPdf = await PDFDocument.load(jdBuffer);
+        const jdPages = await mergedPdf.copyPages(jdPdf, jdPdf.getPageIndices());
+        jdPages.forEach((page) => mergedPdf.addPage(page));
+        console.log(`✅ [MERGED PDF] Added ${jdPages.length} job description pages`);
+      } catch (jdErr) {
+        // Never fail the pack over the JD — CV + report still stand alone.
+        console.warn('⚠️ [MERGED PDF] Job description could not be merged, continuing without it:', jdErr.message);
+      }
+    }
+
     const mergedPdfBuffer = await mergedPdf.save();
     console.log(`🎯 [MERGED PDF] Merge completed. Final size: ${mergedPdfBuffer.length} bytes`);
     return mergedPdfBuffer;
@@ -65,9 +84,10 @@ async function generateMergedPDF(assessmentSessionId, userId) {
       throw new Error('Assessment session not found');
     }
 
-    const [resume, report] = await Promise.all([
+    const [resume, report, jobDescription] = await Promise.all([
       session.resumeId ? SqlModels.Resume.findByPk(session.resumeId) : null,
-      SqlModels.Report.findOne({ where: { assessmentSessionId } })
+      SqlModels.Report.findOne({ where: { assessmentSessionId } }),
+      session.jobDescriptionId ? SqlModels.JobDescription.findByPk(session.jobDescriptionId) : null
     ]);
 
     if (!resume || !resume.s3Key) {
@@ -111,15 +131,23 @@ async function generateMergedPDF(assessmentSessionId, userId) {
     console.log(`📝 [MERGED PDF] Created merged document record: ${mergedDoc.id}`);
 
     console.log('📥 [MERGED PDF] Downloading source documents...');
-    const [resumeBuffer, reportBuffer] = await Promise.all([
+    const [resumeBuffer, reportBuffer, jdBuffer] = await Promise.all([
       downloadPDFFromS3(resume.s3Key),
-      downloadPDFFromS3(report.s3Key)
+      downloadPDFFromS3(report.s3Key),
+      // The JD completes the pack the hiring manager reviews. Optional by
+      // design: older sessions may have no JD, and it must not block the merge.
+      jobDescription?.s3Key
+        ? downloadPDFFromS3(jobDescription.s3Key).catch((e) => {
+            console.warn('⚠️ [MERGED PDF] Could not download job description:', e.message);
+            return null;
+          })
+        : Promise.resolve(null),
     ]);
 
     const mergedBuffer = await mergePDFs(resumeBuffer, reportBuffer, {
       candidateEmail,
       jobTitle: session.jobTitle
-    });
+    }, jdBuffer);
 
     console.log(`📤 [MERGED PDF] Uploading merged PDF to S3: ${s3Key}`);
     await uploadToS3(mergedBuffer, s3Key, 'application/pdf');

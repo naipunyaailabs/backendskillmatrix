@@ -20,8 +20,26 @@ module.exports = (sequelize) => {
       startDate: { type: DataTypes.DATE },
       offerDetails: { type: DataTypes.JSON },
       generatedAt: { type: DataTypes.DATE, defaultValue: DataTypes.NOW },
+      // sentAt starts the +48h acceptance-chaser clock; acceptedAt starts the
+      // +7d / +14d resignation-document clocks. See utils/followUpRules.js.
+      sentAt: { type: DataTypes.DATE },
+      acceptedAt: { type: DataTypes.DATE },
+      // Token-gated, time-bounded acceptance link the candidate opens from the
+      // offer email — mirrors the Interview roomToken/roomExpiresAt pattern.
+      //
+      // NOT `unique: true`: SQL Server treats NULLs as equal for UNIQUE, so a
+      // plain unique constraint cannot be added to a table that already has more
+      // than one row without a token. Uniqueness is enforced by a FILTERED unique
+      // index (WHERE acceptanceToken IS NOT NULL) created in
+      // scripts/sync-offer-followup-tables.js.
+      acceptanceToken: { type: DataTypes.STRING },
+      acceptanceTokenExpiresAt: { type: DataTypes.DATE },
+      declinedAt: { type: DataTypes.DATE },
+      declineReason: { type: DataTypes.TEXT },
       status: {
-        type: DataTypes.ENUM('draft', 'generated', 'sent', 'accepted', 'rejected'),
+        // 'deleted' backs the soft-delete in industrialOfferLetterService; it was
+        // being written without being a permitted value.
+        type: DataTypes.ENUM('draft', 'generated', 'sent', 'accepted', 'rejected', 'declined', 'deleted'),
         defaultValue: 'draft',
       },
       signed: { type: DataTypes.BOOLEAN, defaultValue: false },

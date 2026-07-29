@@ -90,13 +90,17 @@ function applyChannelPostingResult(step, result = {}) {
 
 async function postToExternalChannel(channel, payload = {}, hostedUrl = '') {
   const name = normalizeChannelName(channel);
-  const reference = buildChannelReference(name, payload);
   const shareUrl = buildShareUrl(name, hostedUrl);
   const liveEndpoint = process.env[`JOB_BOARD_${name.toUpperCase()}_API_URL`];
   const apiKey = process.env[`JOB_BOARD_${name.toUpperCase()}_API_KEY`];
 
   // A real board integration: hand it the SkillMatrix hosted link to post.
   if (liveEndpoint) {
+    // Only the live path gets a reference — it is the idempotency key handed to
+    // the board. On the share-only path a generated id like "NAU-LX8Q2K-..."
+    // looks exactly like a real Naukri job id, and reads as proof of a posting
+    // that never happened.
+    const reference = buildChannelReference(name, payload);
     try {
       const response = await axios.post(
         liveEndpoint,
@@ -137,11 +141,13 @@ async function postToExternalChannel(channel, payload = {}, hostedUrl = '') {
     }
   }
 
-  // No integration configured: the board "post" is the hosted SkillMatrix link,
-  // ready to share (one-click intent for LinkedIn, copy-to-post otherwise).
+  // No board API configured — NOTHING was posted to any external board. The
+  // recruiter gets a ready-to-share link to the hosted SkillMatrix listing
+  // (one-click intent for LinkedIn, copy-to-post otherwise). `live: false` is
+  // the signal callers and the UI must key off; it means "not on that board".
   return {
     status: 'shared',
-    reference,
+    reference: '',
     hostedUrl,
     shareUrl,
     url: shareUrl,
@@ -536,6 +542,7 @@ module.exports = {
   sendHRNotificationEmail,
   sendRegistrationGuidanceEmail,
   buildExternalPostingPlan,
+  buildShareUrl,
   applyChannelPostingResult,
   postToExternalChannel,
   postExternalChannels,

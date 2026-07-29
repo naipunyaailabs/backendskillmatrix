@@ -384,7 +384,13 @@ async function sendDocumentCollectionEmail(documentData) {
     'educational-certificates': 'Educational Certificates',
     'experience-certificates': 'Experience Certificates',
     'relieving-letters': 'Relieving Letters',
-    'salary-slips': 'Salary Slips',
+    // Client item 11 names these explicitly, with periods. The period is part of
+    // the label so the candidate is asked for the right span the first time —
+    // "Salary Slips" alone reliably produces a single month.
+    'salary-slips': 'Salary Slips (last 3 months)',
+    'compensation-letter': 'Compensation Letter',
+    'increment-letter': 'Latest Increment Letter',
+    'bank-statement': 'Salary Bank Account Statement (last 6 months)',
     'form-16': 'Form 16',
     'photographs': 'Passport Size Photographs',
     'bank-details': 'Bank Details (Cancelled Cheque or Passbook)',

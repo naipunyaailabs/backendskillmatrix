@@ -301,11 +301,20 @@ class IndustrialOfferLetterService {
       
       // Send email to both candidate and HR
       const emailResult = await sendOfferLetterToBoth(offerLetter.offerDetails, offerLetter.s3Key);
-      
-      // Update offer letter status to 'sent'
-      await this.updateOfferLetter(offerLetterId, companyId, { 
-        status: 'sent',
-        sentAt: new Date()
+
+      // Record the dispatch through the shared path so this offer picks up a
+      // sentAt clock and a token-gated acceptance link like every other offer.
+      // (Previously this wrote status/sentAt directly — and sentAt was not even a
+      // column, so the send timestamp was silently dropped.)
+      const { recordOfferSent } = require('./offerRecordService');
+      await recordOfferSent({
+        offerLetterId,
+        companyId,
+        s3Key: offerLetter.s3Key,
+        filename: offerLetter.filename,
+        candidateName: offerLetter.candidateName,
+        candidateEmail: offerLetter.candidateEmail,
+        position: offerLetter.position,
       });
       
       console.log('✅ [OFFER LETTER] Email sent successfully');

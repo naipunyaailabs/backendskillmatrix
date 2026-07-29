@@ -92,6 +92,15 @@ exports.getDetails = async (req, res, next) => {
         location: jd.location || '', experience: jd.experience || '',
         employmentType: jd.employmentType || '', department: jd.department || '',
         skillsRequired: jd.skillsRequired || [],
+        hiringManagerName: jd.hiringManagerName || '',
+        hiringManagerEmail: jd.hiringManagerEmail || '',
+        managerNotifyThreshold: jd.managerNotifyThreshold ?? null,
+        kpiKra: jd.kpiKra || [],
+        kpiKraGeneratedAt: jd.kpiKraGeneratedAt || null,
+        salaryBand: {
+          min: jd.salaryBandMin === null || jd.salaryBandMin === undefined ? null : Number(jd.salaryBandMin),
+          max: jd.salaryBandMax === null || jd.salaryBandMax === undefined ? null : Number(jd.salaryBandMax),
+        },
         hasParsedFields: !!(jd.companyName || jd.location || jd.experience || jd.employmentType || jd.department),
       },
     });
@@ -114,6 +123,167 @@ exports.updateTitle = async (req, res, next) => {
   } catch (error) {
     console.error('Error updating JD title:', error);
     res.status(500).json({ error: 'Failed to update JD title' });
+  }
+};
+
+// Generates KPIs/KRAs for a role from its job description (client item 3 —
+// required at the offer-approval stage). Reuses the same LLM path as JD
+// generation so there is one place where the provider/model is configured.
+exports.generateKpiKra = async (req, res, next) => {
+  try {
+    if (!process.env.OPENROUTER_API_KEY && !process.env.GROQ_API_KEY) {
+      return res.status(500).json({ success: false, error: 'AI not configured (set OPENROUTER_API_KEY or GROQ_API_KEY)' });
+    }
+
+    const { jdText, jobDescriptionId, title } = req.body;
+
+    // Either raw text (straight after generating a JD) or an existing saved JD.
+    let sourceText = jdText;
+    let roleTitle = title;
+    if (!sourceText && jobDescriptionId) {
+      const jd = await JobDescription.findByPk(jobDescriptionId);
+      if (!jd) return res.status(404).json({ success: false, error: 'Job description not found' });
+      sourceText = jd.descriptionText;
+      roleTitle = roleTitle || jd.title;
+      if (!sourceText) {
+        return res.status(400).json({
+          success: false,
+          error: 'This job description has no stored text to derive KPIs from. Regenerate it, or paste the text.',
+        });
+      }
+    }
+    if (!sourceText) return res.status(400).json({ success: false, error: 'jdText or jobDescriptionId is required' });
+
+    const system = 'You are an experienced HR business partner. You translate job descriptions into measurable Key Result Areas (KRAs) and their Key Performance Indicators (KPIs). KPIs must be specific and measurable — include a number, percentage, frequency or deadline wherever possible. Never invent responsibilities that are not implied by the job description.';
+    const userPrompt = `From the job description below, derive 4-6 Key Result Areas, each with 2-4 measurable KPIs.
+
+Return PLAIN TEXT in exactly this shape, with no preamble and no markdown bold:
+KRA: <area name>
+- <measurable KPI>
+- <measurable KPI>
+
+KRA: <area name>
+- <measurable KPI>
+
+JOB TITLE: ${roleTitle || 'the role'}
+
+JOB DESCRIPTION:
+${sourceText}`;
+
+    const raw = await groqChat(system, userPrompt, { temperature: 0.4, max_tokens: 1200 });
+    if (!raw.trim()) return res.status(502).json({ success: false, error: 'AI returned an empty response' });
+
+    const { parseKpiKra } = require('../utils/kpiParser');
+    const kpiKra = parseKpiKra(raw);
+    if (!kpiKra.length) {
+      // Hand back the raw text so the recruiter is not left with nothing.
+      return res.status(502).json({ success: false, error: 'Could not read KPIs from the AI response', raw });
+    }
+
+    // Persist immediately when generated against a saved JD.
+    if (jobDescriptionId) {
+      await JobDescription.update(
+        { kpiKra, kpiKraGeneratedAt: new Date() },
+        { where: { id: jobDescriptionId } }
+      );
+    }
+
+    res.json({ success: true, kpiKra, raw });
+  } catch (error) {
+    console.error('KPI/KRA generate error:', error.response?.data || error.message);
+    res.status(500).json({ success: false, error: 'Failed to generate KPIs/KRAs' });
+  }
+};
+
+// Saves a hand-edited KPI/KRA set against a JD.
+exports.updateKpiKra = async (req, res, next) => {
+  try {
+    const { kpiKra } = req.body;
+    if (!Array.isArray(kpiKra)) {
+      return res.status(400).json({ success: false, error: 'kpiKra must be an array of { kra, kpis }' });
+    }
+
+    const cleaned = kpiKra
+      .filter((a) => a && typeof a.kra === 'string' && a.kra.trim())
+      .map((a) => ({
+        kra: a.kra.trim(),
+        kpis: Array.isArray(a.kpis) ? a.kpis.filter((k) => typeof k === 'string' && k.trim()).map((k) => k.trim()) : [],
+      }));
+
+    const jd = await JobDescription.findByPk(req.params.id);
+    if (!jd) return res.status(404).json({ success: false, error: 'Job description not found' });
+
+    await jd.update({ kpiKra: cleaned, kpiKraGeneratedAt: new Date() });
+    res.json({ success: true, kpiKra: cleaned });
+  } catch (error) {
+    console.error('KPI/KRA update error:', error.message);
+    res.status(500).json({ success: false, error: 'Failed to save KPIs/KRAs' });
+  }
+};
+
+// Sets / clears the compensation band for a role (client item 13). Advisory —
+// offers outside it are flagged for approval, never blocked.
+exports.updateSalaryBand = async (req, res, next) => {
+  try {
+    const { validateBand } = require('../utils/compBand');
+    const band = validateBand(req.body || {});
+    if (!band.ok) return res.status(400).json({ success: false, error: band.error });
+
+    const jd = await JobDescription.findByPk(req.params.id);
+    if (!jd) return res.status(404).json({ success: false, error: 'Job description not found' });
+
+    await jd.update({
+      salaryBandMin: band.value ? band.value.min : null,
+      salaryBandMax: band.value ? band.value.max : null,
+    });
+
+    res.json({ success: true, salaryBand: band.value || { min: null, max: null } });
+  } catch (error) {
+    console.error('Salary band update error:', error.message);
+    res.status(500).json({ success: false, error: 'Failed to save the compensation band' });
+  }
+};
+
+// Assigns / clears the hiring manager on an existing JD. Separate from
+// updateTitle so JDs created before this feature can be given a manager without
+// regenerating them — otherwise every pre-existing role is permanently unable to
+// route a candidate for review.
+exports.updateHiringManager = async (req, res, next) => {
+  try {
+    const { hiringManagerName, hiringManagerEmail, managerNotifyThreshold } = req.body;
+    const { resolveManagerRecipient, validateNotifyThreshold } = require('../utils/managerRouting');
+
+    const jd = await JobDescription.findByPk(req.params.id);
+    if (!jd) return res.status(404).json({ success: false, error: 'Job description not found' });
+
+    // An explicit empty email clears the assignment.
+    let manager = { email: null, name: null };
+    if (hiringManagerEmail && String(hiringManagerEmail).trim()) {
+      const resolved = resolveManagerRecipient({ explicitEmail: hiringManagerEmail, explicitName: hiringManagerName });
+      if (!resolved.ok) return res.status(400).json({ success: false, error: resolved.error });
+      manager = resolved;
+    }
+
+    const threshold = validateNotifyThreshold(managerNotifyThreshold);
+    if (!threshold.ok) return res.status(400).json({ success: false, error: threshold.error });
+
+    await jd.update({
+      hiringManagerName: manager.name,
+      hiringManagerEmail: manager.email,
+      managerNotifyThreshold: threshold.value,
+    });
+
+    res.json({
+      success: true,
+      hiringManager: {
+        name: jd.hiringManagerName || '',
+        email: jd.hiringManagerEmail || '',
+        notifyThreshold: jd.managerNotifyThreshold ?? null,
+      },
+    });
+  } catch (error) {
+    console.error('Error updating hiring manager:', error.message);
+    res.status(500).json({ success: false, error: 'Failed to update hiring manager' });
   }
 };
 
@@ -350,8 +520,21 @@ Education`;
 
 exports.saveJD = async (req, res, next) => {
   try {
-    const { title, jdText } = req.body;
+    const { title, jdText, hiringManagerName, hiringManagerEmail, managerNotifyThreshold } = req.body;
     if (!title || !jdText) return res.status(400).json({ success: false, error: 'title and jdText are required' });
+
+    // Hiring manager is optional at save time, but if given it must be usable —
+    // an unsendable address here becomes a failed review request much later.
+    const { resolveManagerRecipient, validateNotifyThreshold } = require('../utils/managerRouting');
+    let manager = { email: null, name: null };
+    if (hiringManagerEmail && String(hiringManagerEmail).trim()) {
+      const resolved = resolveManagerRecipient({ explicitEmail: hiringManagerEmail, explicitName: hiringManagerName });
+      if (!resolved.ok) return res.status(400).json({ success: false, error: resolved.error });
+      manager = resolved;
+    }
+
+    const threshold = validateNotifyThreshold(managerNotifyThreshold);
+    if (!threshold.ok) return res.status(400).json({ success: false, error: threshold.error });
 
     const pdfBuffer = await buildJdPdf(title, jdText);
     const safeName = String(title).replace(/[^a-z0-9]+/gi, '_').slice(0, 60) || 'jd';
@@ -365,6 +548,8 @@ exports.saveJD = async (req, res, next) => {
       companyName: parsed.companyName, location: parsed.location, experience: parsed.experience,
       employmentType: parsed.employmentType, department: parsed.department,
       skillsRequired: parsed.skillsRequired, descriptionText: jdText,
+      hiringManagerName: manager.name, hiringManagerEmail: manager.email,
+      managerNotifyThreshold: threshold.value,
     });
 
     res.json({ success: true, jobDescription: { id: jdDoc.id, title: jdDoc.title, filename: jdDoc.filename } });

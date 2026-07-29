@@ -4,26 +4,15 @@ const router = express.Router();
 const controller = require('../controllers/extensionController');
 const { authenticateExtension } = require('../middleware/extensionAuth');
 const { sequelize } = require('../models/sequelize');
+const { ensureCandidatesTable } = require('../utils/ensureCandidatesTable');
 
 const upload = multer({ storage: multer.memoryStorage() });
 
-// Ensure the Candidates table exists (sequelize.sync is broken for MSSQL — see server.js).
-sequelize.query(`IF OBJECT_ID('Candidates', 'U') IS NULL
-  CREATE TABLE Candidates (
-    id CHAR(36) PRIMARY KEY DEFAULT NEWID(),
-    userId CHAR(36) NOT NULL,
-    name NVARCHAR(255),
-    email NVARCHAR(255),
-    phone NVARCHAR(64),
-    source NVARCHAR(32),
-    sourceUrl NVARCHAR(1024),
-    jobDescriptionId CHAR(36) NULL,
-    resumeId CHAR(36) NULL,
-    parsedData NVARCHAR(MAX) DEFAULT '{}',
-    dedupeHash NVARCHAR(128) UNIQUE,
-    createdAt DATETIME2 DEFAULT GETDATE(),
-    updatedAt DATETIME2 DEFAULT GETDATE()
-  )`).catch((e) => console.error('Candidates table ensure error:', e.message));
+// Ensure the Candidates table exists and carries the match columns
+// (sequelize.sync is broken for MSSQL — see server.js). The DDL lives in
+// utils/ensureCandidatesTable.js so the same statements back both this cold-boot
+// call and scripts/sync-candidate-match-columns.js.
+ensureCandidatesTable(sequelize).catch((e) => console.error('Candidates table ensure error:', e.message));
 
 // The extension calls from chrome-extension://<id>. Allow any origin here but note
 // these endpoints are Bearer-guarded (no cookies), so permissive CORS is safe.
@@ -40,5 +29,6 @@ router.get('/jobs', authenticateExtension, controller.listJobs);
 router.post('/resume-extract', authenticateExtension, upload.single('resume'), controller.resumeExtractProxy);
 router.post('/candidates', authenticateExtension, upload.single('resume'), controller.ingest);
 router.get('/candidates', authenticateExtension, controller.listCandidates);
+router.post('/candidates/:id/match', authenticateExtension, controller.matchCandidate);
 
 module.exports = router;

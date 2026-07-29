@@ -115,6 +115,13 @@ app.use('/api', reportRoutes);
 app.use('/api', interviewRoutes);
 app.use('/api', decisionRoutes);
 app.use('/api', require('./routes/identityRoutes'));
+// Public candidate offer response (token-gated, no JWT) — mounted here, ahead of
+// the inline /api/offers/* handlers defined later in this file.
+app.use('/api', require('./routes/offerResponseRoutes'));
+// Hiring/line-manager scorecard (token-gated public pages + recruiter list).
+app.use('/api', require('./routes/managerReviewRoutes'));
+// Background verification case tracking + completion intimation.
+app.use('/api', require('./routes/backgroundCheckRoutes'));
 app.use('/api', analyticsRoutes);
 app.use('/api/extension', require('./routes/extensionRoutes'));
 
@@ -4024,6 +4031,15 @@ processScheduledTests();
 
 console.log('✅ Scheduled test automation system initialized');
 
+// Post-offer follow-up cadence (+48h acceptance chaser, +7d/+14d resignation
+// documents). Self-healing: see services/followUpService.js.
+require('./services/followUpService').startFollowUpSweeper();
+
+// Auto-notify the hiring manager when an AI interview clears the role's score
+// threshold. Polls rather than hooking the interview pipeline — see
+// services/managerAutoNotifyService.js for why.
+require('./services/managerAutoNotifyService').startAutoNotifySweeper();
+
 // ==============================
 // ✅ END SCHEDULED TEST PROCESSING
 // ==============================
@@ -7014,6 +7030,30 @@ app.post('/api/candidates/select', authenticateJWT, async (req, res) => {
       console.warn('Warning: HR email failed but candidate email sent successfully');
     }
 
+    // Persist the offer so the post-offer follow-up cadence has something to act
+    // on. Without this row the +48h acceptance chaser has no clock to start from.
+    try {
+      const { recordOfferSent } = require('./services/offerRecordService');
+      await recordOfferSent({
+        candidateId,
+        assessmentSessionId: assessment.id,
+        companyId: req.user.id,
+        s3Key,
+        filename: fileName,
+        candidateName: candidate.name,
+        candidateEmail,
+        position: offerData.position || assessment.jobTitle,
+        salary: offerData.salary,
+        startDate: offerData.startDate,
+        offerDetails: offerData,
+      });
+    } catch (e) {
+      // The candidate already has the offer in hand; failing the request here
+      // would be misleading. Surface it loudly instead — the follow-up cadence
+      // will not run for this offer until it is recorded.
+      console.error('[OFFER] Failed to persist offer record (follow-ups will not run):', e?.message || e);
+    }
+
     // Resolve or create ScheduledTest to satisfy schema
     let scheduledTestDoc = await SqlModels.ScheduledTest.findOne({ where: { assessmentSessionId: assessment.id } });
     if (!scheduledTestDoc) {
@@ -7168,9 +7208,33 @@ app.post('/api/offers/draft', authenticateJWT, async (req, res) => {
       interviewFeedback: offerData?.interviewFeedback || ''
     });
 
+    // Compensation-parameter check + the KPI/KRA the offer-approval stage needs
+    // (client items 13 and 3). Advisory only: an out-of-band offer is a business
+    // decision that needs visibility and sign-off, not a refusal from the tool.
+    let compliance = { salaryBand: { status: 'no-band', message: null }, kpiKra: [] };
+    try {
+      if (assessment.jobDescriptionId) {
+        const jd = await SqlModels.JobDescription.findByPk(assessment.jobDescriptionId);
+        if (jd) {
+          const { checkSalaryAgainstBand } = require('./utils/compBand');
+          compliance = {
+            salaryBand: checkSalaryAgainstBand(offerData?.salary, {
+              min: jd.salaryBandMin === null || jd.salaryBandMin === undefined ? null : Number(jd.salaryBandMin),
+              max: jd.salaryBandMax === null || jd.salaryBandMax === undefined ? null : Number(jd.salaryBandMax),
+            }),
+            kpiKra: jd.kpiKra || [],
+          };
+        }
+      }
+    } catch (e) {
+      // Never fail drafting an offer over an advisory check.
+      console.error('[OFFER] compliance check failed:', e?.message || e);
+    }
+
     res.status(200).json({
       success: true,
-      offerHtml
+      offerHtml,
+      compliance
     });
 
   } catch (error) {
@@ -7947,6 +8011,27 @@ app.post('/api/offers/finalize', authenticateJWT, async (req, res) => {
       Key: s3Key
     });
     const offerLetterUrl = await presign(command, { expiresIn: 604800 }); // 7 days
+
+    // Persist before sending — see services/offerRecordService.js. Without this
+    // the +48h acceptance chaser has no offer row and no sentAt to count from.
+    try {
+      const { recordOfferSent } = require('./services/offerRecordService');
+      await recordOfferSent({
+        candidateId,
+        assessmentSessionId: assessment.id,
+        companyId: req.user.id,
+        s3Key,
+        filename: fileName,
+        candidateName,
+        candidateEmail: assessment.candidateEmail || offerData?.candidateEmail,
+        position: offerData?.position || assessment.jobTitle,
+        salary: offerData?.salary,
+        startDate: offerData?.startDate,
+        offerDetails: offerData,
+      });
+    } catch (e) {
+      console.error('[OFFER] Failed to persist offer record (follow-ups will not run):', e?.message || e);
+    }
 
     // Import both senders for clarity
     const { sendOfferLetter, sendOfferLetterToHR } = require('./services/interviewService');

@@ -15,4 +15,10 @@ router.get('/candidate-filtering', authenticateJWT, matchingController.candidate
 router.get('/candidates/segmented', authenticateJWT, matchingController.segmentedCandidates);
 router.get('/consent/:apiResponseId', matchingController.consent);
 
+// Web-app mount for matching a captured (extension) candidate. Shares the
+// controller with the extension's Bearer route, but authenticateJWT reads
+// req.cookies.token only, so the app cannot reach the extension mount — and the
+// extension router's wildcard CORS must not be extended to a cookie-auth route.
+router.post('/captures/:id/match', authenticateJWT, require('../controllers/extensionController').matchCandidate);
+
 module.exports = router;

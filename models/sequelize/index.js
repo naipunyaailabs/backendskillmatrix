@@ -17,6 +17,9 @@ const JobPosting = require('./jobPosting')(sequelize);
 const Letterhead = require('./letterhead')(sequelize);
 const MergedDocument = require('./mergedDocument')(sequelize);
 const OfferLetter = require('./offerLetter')(sequelize);
+const OfferFollowUp = require('./offerFollowUp')(sequelize);
+const ManagerReview = require('./managerReview')(sequelize);
+const BackgroundCheck = require('./backgroundCheck')(sequelize);
 const OfferTemplate = require('./offerTemplate')(sequelize);
 const PasswordResetToken = require('./passwordResetToken')(sequelize);
 const Recording = require('./recording')(sequelize);
@@ -131,6 +134,29 @@ Letterhead.hasMany(OfferLetter, { foreignKey: 'letterheadId' });
 OfferLetter.belongsTo(User, { foreignKey: 'companyId' });
 OfferLetter.belongsTo(Letterhead, { foreignKey: 'letterheadId' });
 
+// ---- OfferFollowUp (post-offer email cadence ledger) ----
+OfferLetter.hasMany(OfferFollowUp, { foreignKey: 'offerLetterId', as: 'followUps' });
+OfferFollowUp.belongsTo(OfferLetter, { foreignKey: 'offerLetterId' });
+
+// ---- ManagerReview (hiring-manager scorecard) ----
+User.hasMany(ManagerReview, { foreignKey: 'requestedById', as: 'requestedManagerReviews' });
+ManagerReview.belongsTo(User, { foreignKey: 'requestedById', as: 'requestedBy' });
+AssessmentSession.hasMany(ManagerReview, { foreignKey: 'assessmentSessionId', as: 'managerReviews' });
+ManagerReview.belongsTo(AssessmentSession, { foreignKey: 'assessmentSessionId', as: 'assessmentSession' });
+JobDescription.hasMany(ManagerReview, { foreignKey: 'jobDescriptionId' });
+ManagerReview.belongsTo(JobDescription, { foreignKey: 'jobDescriptionId' });
+
+// ---- BackgroundCheck (BGV case tracking) ----
+User.hasMany(BackgroundCheck, { foreignKey: 'requestedById', as: 'requestedBackgroundChecks' });
+BackgroundCheck.belongsTo(User, { foreignKey: 'requestedById', as: 'requestedBy' });
+AssessmentSession.hasMany(BackgroundCheck, { foreignKey: 'assessmentSessionId', as: 'backgroundChecks' });
+BackgroundCheck.belongsTo(AssessmentSession, { foreignKey: 'assessmentSessionId', as: 'assessmentSession' });
+// NO ACTION, not the Sequelize default CASCADE: OfferLetters already cascades
+// from both AssessmentSessions and Users, so a cascading FK here gives SQL Server
+// multiple cascade paths to the same table and it refuses to create the FK.
+OfferLetter.hasMany(BackgroundCheck, { foreignKey: 'offerLetterId', as: 'backgroundChecks', onDelete: 'NO ACTION' });
+BackgroundCheck.belongsTo(OfferLetter, { foreignKey: 'offerLetterId', onDelete: 'NO ACTION' });
+
 // ---- OfferTemplate ----
 OfferTemplate.belongsTo(User, { foreignKey: 'userId' });
 
@@ -227,7 +253,10 @@ module.exports = {
   Letterhead,
   MergedDocument,
   OfferLetter,
+  OfferFollowUp,
   OfferTemplate,
+  ManagerReview,
+  BackgroundCheck,
   PasswordResetToken,
   Recording,
   Report,

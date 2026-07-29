@@ -9,6 +9,20 @@ const { candidateDedupeHash, validateIngestPayload } = require('../utils/candida
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
+// Kicks off the background match after the response has already been sent.
+// Errors are swallowed here on purpose: runCandidateMatch records its own
+// failure on the candidate row, and an unhandled rejection inside setImmediate
+// would take the process down.
+function dispatchMatch(candidate, matchStatus) {
+  if (matchStatus !== 'pending') return;
+  setImmediate(() => {
+    const { runCandidateMatch } = require('../services/matchService');
+    runCandidateMatch(candidate.id).catch((e) =>
+      console.error('[extension] background match failed:', e?.message || e)
+    );
+  });
+}
+
 // The resume-extraction service (skillmatrix-apis) lives on the same origin as the
 // matching service. Reuse RESUME_JD_MATCHING's origin so no new env var is needed.
 function apisExtractUrl() {
@@ -76,6 +90,25 @@ exports.ingest = async (req, res) => {
     if (!check.ok) return res.status(400).json({ errors: check.errors });
     const { source, sourceUrl, jobDescriptionId, parsedData } = check.value;
 
+    // Ownership-check the JD BEFORE storing anything. Previously this id was
+    // written through unchecked — harmless while nothing read it, but a real
+    // authz hole now that it drives a background match against that JD.
+    // Deliberately checked ahead of the upload below, so a rejected ingest
+    // cannot leave an orphaned blob behind.
+    if (jobDescriptionId) {
+      const ownedJd = await JobDescription.findOne({
+        where: { id: jobDescriptionId, userId: req.user.id },
+        attributes: ['id'],
+      });
+      // Same message whether the JD is absent or belongs to someone else, so
+      // this endpoint cannot be used to probe for valid ids.
+      if (!ownedJd) return res.status(400).json({ errors: ['jobDescriptionId not found'] });
+    }
+
+    // A capture with a job attached is queued for matching; without one there is
+    // nothing to match against.
+    const matchStatus = jobDescriptionId ? 'pending' : 'skipped';
+
     // Optional resume file -> store in blob storage + Resume row (mirrors matchingController).
     let resumeId = null;
     if (req.file && req.file.buffer) {
@@ -104,19 +137,68 @@ exports.ingest = async (req, res) => {
         phone: parsedData.phone || existing.phone,
         source, sourceUrl, jobDescriptionId, parsedData,
         resumeId: resumeId || existing.resumeId,
+        // Reset the match state: re-capturing against a new JD must re-run,
+        // otherwise a stale 'matched' row keeps an outdated score forever.
+        matchStatus,
+        matchError: null,
+        apiResponseId: null,
+        matchedAt: null,
       });
-      return res.status(200).json({ candidate: existing, updated: true });
+      res.status(200).json({ candidate: existing, updated: true });
+      return dispatchMatch(existing, matchStatus);
     }
 
     const candidate = await Candidate.create({
       userId: req.user.id,
       name: parsedData.name || '', email: parsedData.email || '', phone: parsedData.phone || '',
       source, sourceUrl, jobDescriptionId, resumeId, parsedData, dedupeHash,
+      matchStatus,
     });
+    // Respond first — matching takes a matching-service round trip.
     res.status(200).json({ candidate, updated: false });
+    return dispatchMatch(candidate, matchStatus);
   } catch (error) {
     console.error('[extension] ingest error:', error.message);
     res.status(500).json({ error: 'Failed to ingest candidate', details: process.env.NODE_ENV === 'development' ? error.message : undefined });
+  }
+};
+
+// POST /api/extension/candidates/:id/match  (Bearer, from the extension)
+// POST /api/captures/:id/match              (cookie, from the web app)
+//
+// Serves both "attach a job to a capture I saved earlier" and "retry this
+// failed match". Mounted twice because authenticateJWT is cookie-only while the
+// extension is Bearer-only — see routes/extensionRoutes.js and matchingRoutes.js.
+exports.matchCandidate = async (req, res) => {
+  try {
+    const candidate = await Candidate.findOne({ where: { id: req.params.id, userId: req.user.id } });
+    if (!candidate) return res.status(404).json({ error: 'Candidate not found' });
+
+    const jobDescriptionId = req.body?.jobDescriptionId || candidate.jobDescriptionId;
+    if (!jobDescriptionId) {
+      return res.status(400).json({ errors: ['jobDescriptionId is required to match this candidate'] });
+    }
+
+    const ownedJd = await JobDescription.findOne({
+      where: { id: jobDescriptionId, userId: req.user.id },
+      attributes: ['id'],
+    });
+    // Same wording as ingest, so neither endpoint can be used to probe for ids.
+    if (!ownedJd) return res.status(400).json({ errors: ['jobDescriptionId not found'] });
+
+    await candidate.update({
+      jobDescriptionId,
+      matchStatus: 'pending',
+      matchError: null,
+      apiResponseId: null,
+      matchedAt: null,
+    });
+
+    res.status(202).json({ matchStatus: 'pending', candidateId: candidate.id });
+    return dispatchMatch(candidate, 'pending');
+  } catch (error) {
+    console.error('[extension] matchCandidate error:', error.message);
+    return res.status(500).json({ error: 'Failed to queue the match' });
   }
 };
 

@@ -1,22 +1,18 @@
-const axios = require('axios');
-const FormData = require('form-data');
 const { Op } = require('sequelize');
-const { Resume, JobDescription, ApiResponse, AssessmentSession, TestResult, ScheduledTest, JobPoster, JobPost, Application } = require('../models/sequelize');
-const { calculateHash } = require('../utils/hash');
-const { storageService } = require('../utils/storage');
+const { Resume, JobDescription, ApiResponse, AssessmentSession, TestResult, ScheduledTest, JobPoster, JobPost, Application, Candidate } = require('../models/sequelize');
+const { mergeCaptureCandidates } = require('../utils/mergeCaptureCandidates');
 const { handleAutomaticJobPosting, postExternalChannels } = require('../services/externalJobPostingService');
-const sendConsentEmail = require('../services/sendConsentMail');
 const { resolveForUser } = require('../services/identityService');
+const matchService = require('../services/matchService');
 
-let io;
+// axios/FormData/calculateHash/storageService/sendConsentMail moved with the
+// matching pipeline into services/matchService.js.
 
 function setSocketIO(socketIO) {
-  io = socketIO;
+  // The pipeline (and its emitter) now live in matchService; this export stays
+  // the single place callers configure the socket.
+  matchService.setSocketIO(socketIO);
 }
-
-const emitApiResponseUpdate = (newResponse) => {
-  if (io) io.emit('apiResponseUpdated', newResponse);
-};
 
 exports.submit = async (req, res, next) => {
   let duplicateCount = 0;
@@ -29,124 +25,27 @@ exports.submit = async (req, res, next) => {
     const results = [];
     const failures = [];
 
+    // The pipeline itself lives in services/matchService.js so extension
+    // captures run the identical path. This controller is now just the HTTP
+    // adapter: multer shapes in, legacy response shape out.
     for (const jobDescription of files.job_description) {
-      const jdHash = calculateHash(jobDescription.buffer);
-      let jobDescDoc = await JobDescription.findOne({ where: { hash: jdHash } });
-      if (!jobDescDoc) {
-        const jdKey = `job_descriptions/${Date.now()}_${jobDescription.originalname}`;
-        await storageService.upload(jdKey, jobDescription.buffer, 'application/pdf');
-        jobDescDoc = await JobDescription.create({ title: jobDescription.originalname, s3Key: jdKey, filename: jobDescription.originalname, hash: jdHash, userId: req.user.id });
+      const batch = await matchService.runMatchBatch({
+        userId: req.user.id,
+        resumes: files.resumes.map((r) => ({ buffer: r.buffer, filename: r.originalname })),
+        jd: { buffer: jobDescription.buffer, filename: jobDescription.originalname },
+      });
+
+      for (const r of batch.results) {
+        if (r.reused) duplicateCount++;
+        results.push({
+          resumeId: r.resumeId,
+          jobDescriptionId: r.jobDescriptionId,
+          matchingResult: r.matchingResult,
+        });
       }
-
-      // Resolve/store every resume first, and filter out ones already matched
-      // against this JD, so the matching service only sees genuinely new work.
-      const pending = [];
-      for (const resume of files.resumes) {
-        const resumeHash = calculateHash(resume.buffer);
-        let resumeDoc = await Resume.findOne({ where: { hash: resumeHash } });
-        if (!resumeDoc) {
-          const resumeKey = `resumes/${Date.now()}_${resume.originalname}`;
-          await storageService.upload(resumeKey, resume.buffer, 'application/pdf');
-          resumeDoc = await Resume.create({ title: resume.originalname, s3Key: resumeKey, filename: resume.originalname, hash: resumeHash, userId: req.user.id });
-        }
-
-        const existingResponse = await ApiResponse.findOne({ where: { hash: `${resumeHash}-${jdHash}` } });
-        if (existingResponse) {
-          duplicateCount++;
-          results.push({ resumeId: resumeDoc.id, jobDescriptionId: jobDescDoc.id, matchingResult: existingResponse.matchingResult });
-          continue;
-        }
-
-        pending.push({ resume, resumeHash, resumeDoc });
-      }
-
-      if (pending.length === 0) continue;
-
-      // One request for the whole batch. Sending one resume per request made the
-      // matching service re-extract the job description every single time - the
-      // dominant cost of a multi-resume submission.
-      const postMatch = async (entries) => {
-        const fd = new FormData();
-        for (const { resume } of entries) {
-          fd.append('resumes', resume.buffer, resume.originalname);
-        }
-        fd.append('job_description', jobDescription.buffer, jobDescription.originalname);
-        const r = await axios.post(process.env.RESUME_JD_MATCHING, fd, { headers: fd.getHeaders(), timeout: 300000 });
-        return r.data;
-      };
-
-      // matchedByIndex[i] holds the match payload for pending[i].
-      const matchedByIndex = new Array(pending.length).fill(null);
-      const errorByIndex = new Array(pending.length).fill(null);
-
-      try {
-        const d = await postMatch(pending);
-        const batch = d?.['POST Response'] || [];
-        for (const entry of batch) {
-          const i = typeof entry.resumeIndex === 'number' ? entry.resumeIndex : batch.indexOf(entry);
-          if (i >= 0 && i < pending.length) matchedByIndex[i] = [entry];
-        }
-        for (const e of (d?.errors || [])) {
-          if (typeof e.resumeIndex === 'number') errorByIndex[e.resumeIndex] = e.error;
-        }
-      } catch (e) {
-        const reason = e.response?.data?.errors?.[0]?.error || e.response?.data?.error || e.message;
-        for (let i = 0; i < pending.length; i++) errorByIndex[i] = reason;
-      }
-
-      // OCR fallback, only for resumes whose failure looks like unreadable text.
-      const isTextExtractionError = (msg) => {
-        if (!msg || typeof msg !== 'string') return false;
-        const triggers = ['no text', 'text extraction', 'empty pdf', 'unable to read', 'cannot extract', 'no content', 'blank page', 'text not found', 'could not extract', 'failed to process'];
-        return triggers.some(t => msg.toLowerCase().includes(t));
-      };
-
-      for (let i = 0; i < pending.length; i++) {
-        if (matchedByIndex[i] || !isTextExtractionError(errorByIndex[i])) continue;
-        try {
-          const { ocrPdfToText, buildTextPdf } = require('../services/ocrService');
-          const ocrText = await ocrPdfToText(pending[i].resume.buffer);
-          if (ocrText && ocrText.length > 50) {
-            const textPdf = await buildTextPdf(ocrText, pending[i].resume.originalname);
-            const retry = await postMatch([
-              { resume: { buffer: textPdf, originalname: pending[i].resume.originalname } },
-            ]);
-            const first = retry?.['POST Response']?.[0];
-            if (first) {
-              matchedByIndex[i] = [first];
-              errorByIndex[i] = null;
-            }
-          }
-        } catch (ocrErr) {
-          console.error('OCR fallback failed:', ocrErr.message);
-        }
-      }
-
-      for (let i = 0; i < pending.length; i++) {
-        const { resume, resumeHash, resumeDoc } = pending[i];
-        const matchPayload = matchedByIndex[i];
-
-        if (matchPayload) {
-          const savedResponse = await ApiResponse.create({
-            resumeId: resumeDoc.id, jobDescriptionId: jobDescDoc.id,
-            matchingResult: matchPayload, hash: `${resumeHash}-${jdHash}`,
-            userId: req.user.id
-          });
-
-          const extractedEmail = matchPayload?.[0]?.["Resume Data"]?.email;
-          if (extractedEmail) {
-            // Fire-and-forget: an SMTP round-trip per candidate inside the
-            // request path added seconds to every submission.
-            setImmediate(() => {
-              sendConsentEmail(extractedEmail, savedResponse.id)
-                .catch((err) => console.error('Consent email failed:', err.message));
-            });
-          }
-          emitApiResponseUpdate(savedResponse);
-          results.push({ resumeId: resumeDoc.id, jobDescriptionId: jobDescDoc.id, matchingResult: matchPayload });
-        } else {
-          failures.push({ resume: resume.originalname, reason: errorByIndex[i] || 'Matching failed' });
-        }
+      // The legacy response keys this `resume`, not `filename`.
+      for (const f of batch.failures) {
+        failures.push({ resume: f.filename, reason: f.reason });
       }
     }
 
@@ -315,11 +214,29 @@ exports.candidateFiltering = async (req, res, next) => {
       }
     }
 
-    const allCandidates = [...enrichedResponses, ...scheduledCandidates, ...applicationCandidates];
+    // Fourth source: profiles captured from LinkedIn/Naukri by the browser
+    // extension. Only unmatched ones — matched captures already arrive above
+    // through ApiResponse with a real score. See utils/mergeCaptureCandidates.js.
+    let captureCandidates = [];
+    try {
+      const captures = await Candidate.findAll({
+        where: { userId: req.user.id },
+        order: [['createdAt', 'DESC']],
+      });
+      captureCandidates = mergeCaptureCandidates(captures.map((c) => c.get({ plain: true })), seenEmails, jdMetaMap);
+    } catch (e) {
+      // A capture-table problem must not take down the whole candidate list.
+      console.error('Capture source failed:', e?.message || e);
+    }
+
+    const allCandidates = [...enrichedResponses, ...scheduledCandidates, ...applicationCandidates, ...captureCandidates];
     const identityMap = await resolveForUser(req.user.id).catch(() => new Map());
     allCandidates.forEach((c) => {
       const email = (c.matchingResult?.[0]?.["Resume Data"]?.email || '').toLowerCase();
-      c.canonicalId = identityMap.get(email)?.canonicalId || `email:${email}`;
+      // Emailless captures need their own identity, or they would all collapse
+      // onto the shared `email:` key.
+      c.canonicalId = identityMap.get(email)?.canonicalId
+        || (email ? `email:${email}` : `capture:${c.candidateId || c.id}`);
     });
     res.status(200).json(allCandidates);
   } catch (error) {
