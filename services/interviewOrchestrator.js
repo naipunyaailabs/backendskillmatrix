@@ -74,7 +74,11 @@ class InterviewSession {
     this.stt.on('speech-start', () => this._onSpeechStart());
     this.stt.on('speech-end', () => this._onSpeechEnd());
     this.stt.on('error', (err) => console.error('[Interview][STT]', err?.message || err));
-    this.stt.on('close', () => { if (!this.ended) console.warn('[Interview][STT] closed mid-session'); });
+    this.stt.on('close', (info) => {
+      // Log the close code/reason — a bare "closed mid-session" hid a hard
+      // protocol rejection from Sarvam for a long time.
+      if (!this.ended) console.warn(`[Interview][STT] closed mid-session (code=${info?.code ?? '?'} reason=${info?.reason || 'none'})`);
+    });
 
     await this.stt.connect();
     if (this.botSession) { this.botSession.sttSessionId = this.socket.id; }

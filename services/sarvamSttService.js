@@ -15,14 +15,44 @@ const { EventEmitter } = require('events');
 // handshake (browser WebSocket can't set headers — this is why the backend, via
 // the `ws` package, owns the Sarvam connection, not the client).
 //
-// ⚠ VERIFY (spec Phase 0 / §6.4): the exact WS URL query params, the audio
-// framing, and the inbound message JSON shape (`type: "data" | "events"`,
-// `signal_type`, `transcript`, `language_code`) must be confirmed against the
-// live Sarvam docs / official SDK before this is trusted in production. The
-// parsing below is deliberately tolerant of small shape differences.
+// WIRE CONTRACT — verified live on 2026-07-29 via scripts/probe-sarvam-shapes2.js.
+// Outbound audio frame:
+//   {"audio":{"data":"<base64 pcm16>","encoding":"audio/wav","sample_rate":16000}}
+// Inbound:
+//   {"type":"events","data":{"signal_type":"START_SPEECH"|"END_SPEECH",...}}
+//   {"type":"data","data":{"transcript":"...","language_code":"en-IN",...}}
+//
+// Two things are non-obvious and were previously wrong:
+//   1. `audio` must be a TOP-LEVEL object. Sending {type:'audio',data:{audio:'<b64>'}}
+//      makes Sarvam answer "Invalid request: 'audio' must not be None." and close
+//      the socket — which showed up only as "[Interview][STT] closed mid-session".
+//   2. `vad_signals=true` is REQUIRED on the URL. Without it the server accepts
+//      audio and returns NOTHING — no transcripts and no VAD — so captions stay
+//      blank and the turn never ends.
 // ---------------------------------------------------------------------------
 
 const SARVAM_WS_BASE = process.env.SARVAM_WS_BASE || 'wss://api.sarvam.ai';
+
+// One frame of candidate audio, in the shape Sarvam accepts.
+function buildAudioFrame(base64Audio, sampleRate) {
+  return {
+    audio: {
+      data: base64Audio,
+      encoding: 'audio/wav',
+      sample_rate: sampleRate,
+    },
+  };
+}
+
+function buildSttUrl({ base = SARVAM_WS_BASE, model, language }) {
+  const params = new URLSearchParams({
+    model,
+    language_code: language,
+    // Required — see note above.
+    vad_signals: 'true',
+  });
+  return `${base}/speech-to-text/ws?${params.toString()}`;
+}
 
 class SarvamStt extends EventEmitter {
   constructor(opts = {}) {
@@ -40,11 +70,7 @@ class SarvamStt extends EventEmitter {
     return new Promise((resolve, reject) => {
       if (!this.apiKey) return reject(new Error('SARVAM_API_KEY is not set'));
 
-      const params = new URLSearchParams({
-        model: this.model,
-        language_code: this.language,
-      });
-      const url = `${SARVAM_WS_BASE}/speech-to-text/ws?${params.toString()}`;
+      const url = buildSttUrl({ model: this.model, language: this.language });
 
       this.ws = new WebSocket(url, {
         headers: { 'api-subscription-key': this.apiKey },
@@ -60,10 +86,12 @@ class SarvamStt extends EventEmitter {
         this.emit('error', err);
         if (!this.ready) reject(err);
       });
-      this.ws.on('close', () => {
+      // Surface the close code/reason. These were previously discarded, which is
+      // why a hard protocol rejection looked like a generic "closed mid-session".
+      this.ws.on('close', (code, reason) => {
         this.ready = false;
         this.closed = true;
-        this.emit('close');
+        this.emit('close', { code, reason: reason?.toString() || '' });
       });
     });
   }
@@ -98,14 +126,8 @@ class SarvamStt extends EventEmitter {
   // Feed one chunk of candidate audio. Expects a PCM16 mono 16 kHz Buffer.
   sendAudio(pcmBuffer) {
     if (!this.ready || this.closed) return;
-    this._send({
-      type: 'audio',
-      data: {
-        audio: Buffer.isBuffer(pcmBuffer) ? pcmBuffer.toString('base64') : pcmBuffer,
-        encoding: 'audio/wav',
-        sample_rate: this.sampleRate,
-      },
-    });
+    const base64 = Buffer.isBuffer(pcmBuffer) ? pcmBuffer.toString('base64') : pcmBuffer;
+    this._send(buildAudioFrame(base64, this.sampleRate));
   }
 
   close() {
@@ -120,4 +142,4 @@ class SarvamStt extends EventEmitter {
   }
 }
 
-module.exports = { SarvamStt };
+module.exports = { SarvamStt, buildAudioFrame, buildSttUrl };

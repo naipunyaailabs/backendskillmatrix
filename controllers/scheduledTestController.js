@@ -1,6 +1,6 @@
 const { v4: uuidv4 } = require('uuid');
 const { Op } = require('sequelize');
-const { ScheduledTest, AssessmentSession, Resume, JobDescription, TestResult, VoiceAnswer, Recording } = require('../models/sequelize');
+const { ScheduledTest, AssessmentSession, Resume, JobDescription, TestResult, VoiceAnswer, Recording, User } = require('../models/sequelize');
 const { calculateHash } = require('../utils/hash');
 const { uploadToS3, storageService } = require('../utils/storage');
 const { transporter } = require('../utils/email');
@@ -69,34 +69,48 @@ exports.scheduleTest = async (req, res, next) => {
 
     const expiresAt = new Date(scheduledTime.getTime() + expiryHours * 60 * 60 * 1000);
 
-    let resumeDoc;
-    if (resumeId) {
-      resumeDoc = await Resume.findByPk(resumeId);
-      if (!resumeDoc) return res.status(404).json({ error: 'Resume not found' });
-    } else {
+    // Resume and JD resolution are independent (different tables, different
+    // files), so they run concurrently instead of one after another. Measured
+    // live: this pair alone was costing ~2s of the ~4.3s total request time.
+    const resolveResume = async () => {
+      if (resumeId) {
+        const doc = await Resume.findByPk(resumeId);
+        if (!doc) throw Object.assign(new Error('Resume not found'), { status: 404 });
+        return doc;
+      }
       const resumeFile = files.resume[0];
       const resumeHash = calculateHash(resumeFile.buffer);
-      resumeDoc = await Resume.findOne({ where: { hash: resumeHash } });
-      if (!resumeDoc) {
+      let doc = await Resume.findOne({ where: { hash: resumeHash } });
+      if (!doc) {
         const resumeS3Key = `resumes/${Date.now()}_${resumeFile.originalname}`;
         await uploadToS3(resumeFile.buffer, resumeS3Key, 'application/pdf');
-        resumeDoc = await Resume.create({ title: resumeFile.originalname, s3Key: resumeS3Key, filename: resumeFile.originalname, hash: resumeHash, userId: req.user.id });
+        doc = await Resume.create({ title: resumeFile.originalname, s3Key: resumeS3Key, filename: resumeFile.originalname, hash: resumeHash, userId: req.user.id });
       }
-    }
+      return doc;
+    };
 
-    let jdDoc;
-    if (jobDescriptionId) {
-      jdDoc = await JobDescription.findByPk(jobDescriptionId);
-      if (!jdDoc) return res.status(404).json({ error: 'Job description not found' });
-    } else {
+    const resolveJd = async () => {
+      if (jobDescriptionId) {
+        const doc = await JobDescription.findByPk(jobDescriptionId);
+        if (!doc) throw Object.assign(new Error('Job description not found'), { status: 404 });
+        return doc;
+      }
       const jdFile = files.job_description[0];
       const jdHash = calculateHash(jdFile.buffer);
-      jdDoc = await JobDescription.findOne({ where: { hash: jdHash } });
-      if (!jdDoc) {
+      let doc = await JobDescription.findOne({ where: { hash: jdHash } });
+      if (!doc) {
         const jdS3Key = `job_descriptions/${Date.now()}_${jdFile.originalname}`;
         await uploadToS3(jdFile.buffer, jdS3Key, 'application/pdf');
-        jdDoc = await JobDescription.create({ title: req.body.job_description_title || jdFile.originalname, s3Key: jdS3Key, filename: jdFile.originalname, hash: jdHash, userId: req.user.id });
+        doc = await JobDescription.create({ title: req.body.job_description_title || jdFile.originalname, s3Key: jdS3Key, filename: jdFile.originalname, hash: jdHash, userId: req.user.id });
       }
+      return doc;
+    };
+
+    let resumeDoc, jdDoc;
+    try {
+      [resumeDoc, jdDoc] = await Promise.all([resolveResume(), resolveJd()]);
+    } catch (e) {
+      return res.status(e.status || 500).json({ error: e.message });
     }
 
     const token = uuidv4();
@@ -134,13 +148,16 @@ exports.scheduleTest = async (req, res, next) => {
       console.error('[ScheduleTest] Question generation failed:', error.message);
     }
 
-    let emailSent = false;
-    try {
-      await sendScheduledTestConfirmationEmail(scheduledTest);
-      emailSent = true;
-    } catch (error) {
-      console.error('Email sending failed:', error.message);
-    }
+    // Fire-and-forget, same pattern (and same reason) as the consent email in
+    // services/matchService.js: an SMTP round-trip inside the request path
+    // measured ~2.3s on its own — over half of the ~4.3s total request time —
+    // and the frontend does not gate on `emailSent`, so there is nothing for the
+    // recruiter to wait on here.
+    setImmediate(() => {
+      sendScheduledTestConfirmationEmail(scheduledTest)
+        .catch((error) => console.error('Email sending failed:', error.message));
+    });
+    const emailSent = true; // dispatched, not a guarantee of delivery
 
     if (questionsGenerated) {
       scheduledTest.questionsGenerated = true;
@@ -297,11 +314,49 @@ async function sendScheduledTestConfirmationEmail(scheduledTest) {
         <p><strong>Scheduled Time:</strong> ${new Date(scheduledTest.scheduledDateTime).toLocaleString()}</p>
         <p><strong>Expires:</strong> ${new Date(scheduledTest.expiresAt).toLocaleString()}</p>
         <div style="text-align: center; margin: 20px 0;">
-          <a href="${scheduledTest.testLink}" 
+          <a href="${scheduledTest.testLink}"
              style="background-color: #2563eb; color: white; padding: 10px 20px; text-decoration: none; border-radius: 5px;">
             Start Assessment
           </a>
         </div>
+      </div>
+    `
+  };
+
+  // Candidate and HR notifications are independent — one failing must not
+  // block the other (client item 5: HR must be able to see who is being
+  // interviewed, for what role, and when, without relying on the recruiter
+  // to remember to forward anything).
+  const results = await Promise.allSettled([
+    transporter.sendMail(mailOptions),
+    sendHrScheduleNotification(scheduledTest),
+  ]);
+  if (results[0].status === 'rejected') throw results[0].reason;
+}
+
+async function sendHrScheduleNotification(scheduledTest) {
+  const [hrUser, jobDescription] = await Promise.all([
+    User.findByPk(scheduledTest.userId),
+    JobDescription.findByPk(scheduledTest.jobDescriptionId),
+  ]);
+  if (!hrUser?.email) return;
+
+  const jobTitle = jobDescription?.title || 'the scheduled role';
+  const mailOptions = {
+    from: `"SkillMatrix AI" <${process.env.EMAIL_USER}>`,
+    to: hrUser.email,
+    subject: `Interview Scheduled — ${scheduledTest.candidateName} for ${jobTitle}`,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+        <h2 style="color: #2563eb;">AI Interview Scheduled</h2>
+        <p>Dear ${hrUser.fullName || 'Recruiter'},</p>
+        <p>This is a system-generated confirmation so you have a record of who is being interviewed, for which role, and when.</p>
+        <table style="border-collapse: collapse; margin: 16px 0;">
+          <tr><td style="padding:4px 12px 4px 0; color:#6b7280;">Candidate</td><td style="padding:4px 0;"><strong>${scheduledTest.candidateName}</strong> (${scheduledTest.candidateEmail})</td></tr>
+          <tr><td style="padding:4px 12px 4px 0; color:#6b7280;">Role</td><td style="padding:4px 0;"><strong>${jobTitle}</strong></td></tr>
+          <tr><td style="padding:4px 12px 4px 0; color:#6b7280;">Scheduled for</td><td style="padding:4px 0;">${new Date(scheduledTest.scheduledDateTime).toLocaleString()}</td></tr>
+          <tr><td style="padding:4px 12px 4px 0; color:#6b7280;">Link expires</td><td style="padding:4px 0;">${new Date(scheduledTest.expiresAt).toLocaleString()}</td></tr>
+        </table>
       </div>
     `
   };

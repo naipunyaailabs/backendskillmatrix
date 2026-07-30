@@ -27,6 +27,8 @@ router.post('/start-voice-assessment', assessmentController.startVoiceAssessment
 router.post('/submit-voice-answer', audioUpload, assessmentController.submitVoiceAnswer);
 router.post('/complete-voice-assessment', assessmentController.completeVoiceAssessment);
 router.get('/validate-assessment/:token', assessmentController.validateAssessment);
+router.post('/request-otp/:token', assessmentController.requestOtp);
+router.post('/verify-otp/:token', assessmentController.verifyOtp);
 router.get('/assessment-questions/:token', assessmentController.getAssessmentQuestions);
 router.post('/evaluate-answers/:sessionId', assessmentController.evaluateAnswers);
 router.post('/submit-score', assessmentController.submitScore);

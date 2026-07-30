@@ -7,6 +7,7 @@ const { AssessmentSession, TestResult, VoiceAnswer, Recording, Resume, JobDescri
 const { buildValidationData } = require('./assessmentValidationPayload');
 const { storageService, getS3ReadStream, streamToBuffer, uploadToS3 } = require('../utils/storage');
 const { transporter } = require('../utils/email');
+const { generateOtp, hashOtp, otpExpiryFrom, verifyOtp: checkOtp } = require('../utils/otp');
 
 exports.generateQuestions = async (req, res, next) => {
   try {
@@ -161,10 +162,15 @@ exports.completeAssessment = async (req, res, next) => {
       await session.save();
     }
 
-    const mcqScore = session.questions.reduce((correct, q) =>
+    // Hygiene questions (notice period, CTC, reporting structure, etc. —
+    // client item 7) are screening facts, not knowledge questions: there is
+    // no "correct" notice period, so they're captured in the report but left
+    // out of the score entirely rather than silently marked wrong.
+    const scorableQuestions = session.questions.filter(q => q.category !== 'hygiene');
+    const mcqScore = scorableQuestions.reduce((correct, q) =>
       q.userAnswer === q.correctAnswer ? correct + 1 : correct, 0
     );
-    const totalQuestions = session.questions.length;
+    const totalQuestions = scorableQuestions.length;
     const score = totalQuestions > 0 ? (mcqScore / totalQuestions) * 100 : 0;
 
     let testResult = await TestResult.findOne({ where: { assessmentSessionId: sessionId } });
@@ -228,10 +234,75 @@ exports.validateAssessment = async (req, res, next) => {
       ? await Interview.findOne({ where: { scheduledTestId: scheduledTest.id } })
       : null;
 
-    res.json({ valid: true, data: buildValidationData(session, scheduledTest, interview) });
+    res.json({ valid: true, data: buildValidationData(session, scheduledTest, interview, !!session.otpVerifiedAt) });
   } catch (error) {
     console.error('Error validating assessment:', error);
     res.status(500).json({ valid: false, error: 'Server error' });
+  }
+};
+
+// Emails a fresh 6-digit code to the candidate's registered address. Safe to
+// call repeatedly (resend) — each call simply overwrites the previous code.
+exports.requestOtp = async (req, res, next) => {
+  try {
+    const { token } = req.params;
+    const session = await AssessmentSession.findOne({ where: { testLink: { [Op.like]: `%${token}%` } } });
+    if (!session) return res.status(404).json({ success: false, error: 'Invalid assessment link' });
+    if (session.status === 'completed') {
+      return res.status(410).json({ success: false, error: 'Assessment already completed' });
+    }
+
+    const code = generateOtp();
+    session.otpCode = hashOtp(code);
+    session.otpExpiresAt = otpExpiryFrom();
+    await session.save();
+
+    await transporter.sendMail({
+      from: `"SkillMatrix AI" <${process.env.SMTP_USER || process.env.EMAIL_USER}>`,
+      to: session.candidateEmail,
+      subject: 'Your verification code — SkillMatrix AI Interview',
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto;">
+          <h2 style="color: #2563eb;">Verify it's you</h2>
+          <p>Enter this code to start your assessment for <strong>${session.jobTitle}</strong>:</p>
+          <p style="font-size: 32px; font-weight: bold; letter-spacing: 6px; text-align: center; margin: 24px 0;">${code}</p>
+          <p style="color: #6b7280; font-size: 13px;">This code expires in 10 minutes. If you didn't request this, you can ignore this email.</p>
+        </div>
+      `,
+    });
+
+    res.json({ success: true, message: 'Verification code sent' });
+  } catch (error) {
+    console.error('Error sending OTP:', error);
+    res.status(500).json({ success: false, error: 'Failed to send verification code' });
+  }
+};
+
+// Single-use: a correct verification clears the code so it can't be replayed,
+// and stamps otpVerifiedAt, which is what actually unlocks exam content.
+exports.verifyOtp = async (req, res, next) => {
+  try {
+    const { token } = req.params;
+    const { code } = req.body;
+    const session = await AssessmentSession.findOne({ where: { testLink: { [Op.like]: `%${token}%` } } });
+    if (!session) return res.status(404).json({ success: false, error: 'Invalid assessment link' });
+
+    const result = checkOtp({
+      submittedCode: code,
+      storedHash: session.otpCode,
+      expiresAt: session.otpExpiresAt,
+    });
+    if (!result.ok) return res.status(400).json({ success: false, error: result.error });
+
+    session.otpVerifiedAt = new Date();
+    session.otpCode = null;
+    session.otpExpiresAt = null;
+    await session.save();
+
+    res.json({ success: true, message: 'Identity verified' });
+  } catch (error) {
+    console.error('Error verifying OTP:', error);
+    res.status(500).json({ success: false, error: 'Failed to verify code' });
   }
 };
 
@@ -240,6 +311,9 @@ exports.getAssessmentQuestions = async (req, res, next) => {
     const { token } = req.params;
     const session = await AssessmentSession.findOne({ where: { testLink: { [Op.like]: `%${token}%` } } });
     if (!session) return res.status(404).json({ error: 'Session not found' });
+    if (!session.otpVerifiedAt) {
+      return res.status(403).json({ error: 'Identity verification required before starting the assessment' });
+    }
 
     res.json({ success: true, questions: session.questions, voiceQuestions: session.voiceQuestions });
   } catch (error) {

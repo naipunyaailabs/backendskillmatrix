@@ -27,7 +27,11 @@ class SarvamTts extends EventEmitter {
     super();
     this.apiKey = opts.apiKey || process.env.SARVAM_API_KEY;
     this.model = opts.model || process.env.SARVAM_TTS_MODEL || 'bulbul:v2';
-    this.speaker = opts.speaker || process.env.SARVAM_TTS_SPEAKER || 'anushka';
+    // 'anushka' was the default here, but it is a bulbul:v2 speaker — bulbul:v3
+    // rejects it outright (400 "not compatible with model bulbul:v3"), so any
+    // deployment missing SARVAM_TTS_SPEAKER broke immediately. priya is valid on
+    // v3 and is the speaker verified against live Sarvam.
+    this.speaker = opts.speaker || process.env.SARVAM_TTS_SPEAKER || 'priya';
     this.language = opts.language || process.env.SARVAM_TTS_LANGUAGE || 'en-IN';
     this.sampleRate = opts.sampleRate || Number(process.env.SARVAM_TTS_SAMPLE_RATE) || 22050;
     this.ws = null;
@@ -88,8 +92,14 @@ class SarvamTts extends EventEmitter {
       try { this.emit('audio', Buffer.from(b64, 'base64')); } catch (_) { /* skip bad frame */ }
     }
 
+    // Verified live (scripts/probe-sarvam.js): completion arrives as
+    //   {"type":"event","data":{"event_type":"final"}}
+    // The old check looked for type 'complete'/'completion'/'done'/'flush_complete',
+    // none of which Sarvam sends — so 'done' never fired and every utterance sat
+    // on the orchestrator's 25s guard timer before the next question was asked.
     const t = msg?.type || msg?.event;
-    if (t === 'complete' || t === 'completion' || t === 'done' || t === 'flush_complete') {
+    const eventType = msg?.data?.event_type;
+    if (eventType === 'final' || t === 'complete' || t === 'completion' || t === 'done' || t === 'flush_complete') {
       this.emit('done');
     }
   }

@@ -164,11 +164,17 @@ async function generateAssessmentReport(sessionId, userId) {
     .text(`Video Score: ${(testResult.videoScore || 0).toFixed(2)}/100`, 60)
     .text(`Combined Score: ${(testResult.combinedScore || 0).toFixed(2)}/100`, 60);
 
+  // Hygiene questions (notice period, CTC, reporting structure, etc.) have no
+  // "correct" answer — they're screening facts, not knowledge questions — so
+  // they get their own section instead of being graded like the rest.
+  const scoredQuestions = session.questions.filter(q => q.category !== 'hygiene');
+  const hygieneQuestions = session.questions.filter(q => q.category === 'hygiene');
+
   doc.addPage();
   doc.fillColor('#1e293b').fontSize(14).text('MCQ Assessment Details', 70, 70, { underline: true });
   doc.moveDown(1);
 
-  session.questions.forEach((q, i) => {
+  scoredQuestions.forEach((q, i) => {
     if (doc.y > 680) doc.addPage();
     doc.fontSize(12).fillColor('#334155').font('Helvetica-Bold')
       .text(`Q${i + 1}: ${q.question}`, 80, doc.y + 10);
@@ -177,6 +183,22 @@ async function generateAssessmentReport(sessionId, userId) {
       .text(`Correct Answer: ${q.correctAnswer}`, 100);
     doc.moveDown(2);
   });
+
+  if (hygieneQuestions.length) {
+    if (doc.y > 620) doc.addPage();
+    doc.moveDown(1);
+    doc.fillColor('#1e293b').fontSize(14).text('Candidate Screening Information', 70, doc.y, { underline: true });
+    doc.moveDown(1);
+
+    hygieneQuestions.forEach((q, i) => {
+      if (doc.y > 680) doc.addPage();
+      doc.fontSize(12).fillColor('#334155').font('Helvetica-Bold')
+        .text(`${i + 1}. ${q.question}`, 80, doc.y + 10);
+      doc.font('Helvetica').fontSize(10).fillColor('#64748b')
+        .text(`Response: ${q.userAnswer || 'Not answered'}`, 100);
+      doc.moveDown(2);
+    });
+  }
 
   doc.addPage();
   doc.fillColor('#1e293b').fontSize(14).text('Voice Assessment', 70, 70, { underline: true });

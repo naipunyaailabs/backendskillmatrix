@@ -4,7 +4,6 @@ const crypto = require('crypto');
 const PDFDocument = require('pdfkit');
 const { v4: uuidv4 } = require('uuid');
 const {
-  User,
   JobDescription,
   ApiResponse,
   JobPosting,
@@ -34,7 +33,12 @@ exports.getById = async (req, res, next) => {
   try {
     const jd = await JobDescription.findByPk(req.params.jobDescriptionId);
     if (!jd) return res.status(404).json({ error: 'Job description not found.' });
-    const url = await storageService.getSignedViewUrl(jd.s3Key, jd.filename);
+    // ?download=1 must force a Content-Disposition: attachment link, not just
+    // reopen the same inline-view URL the "View" button already uses.
+    const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+    const url = wantsDownload
+      ? await storageService.getSignedDownloadUrl(jd.s3Key, jd.filename)
+      : await storageService.getSignedViewUrl(jd.s3Key, jd.filename);
     res.status(200).json({ url });
   } catch (error) {
     console.error('Error retrieving JD:', error.message);
@@ -477,14 +481,28 @@ exports.generateJD = async (req, res, next) => {
 
     const { roleType, jobFunction, company, location, experience, employmentType, skills, extra } = req.body;
     if (!roleType || !roleType.trim()) return res.status(400).json({ success: false, error: 'Role / title is required' });
+    // No silent fallback to the recruiter's own account company — for an
+    // agency/TA-practice user this role is very often being hired for a
+    // client company, not for the account holder itself.
+    if (!company || !company.trim()) return res.status(400).json({ success: false, error: 'Company is required' });
+    const companyName = company.trim();
 
-    const hrUser = await User.findByPk(req.user.id);
-    const companyName = company || hrUser?.companyName || 'Our Company';
+    // Recruiters routinely leave Function/Location/Experience sparse (or type
+    // the role title itself into "Department" when nothing else fits, e.g.
+    // "Department: Helper"). The model is the only thing that can turn a bare
+    // "Hyderabad" / "1 year" / duplicated role name into something a hiring
+    // manager can act on, so the prompt has to demand that explicitly rather
+    // than let the model just echo back whatever was typed.
+    const jobFunctionLooksLikeRoleTitle = jobFunction && roleType &&
+      jobFunction.trim().toLowerCase() === roleType.trim().toLowerCase();
+    const functionInstruction = (!jobFunction || jobFunctionLooksLikeRoleTitle)
+      ? '(not given — infer a real functional department for this role, e.g. "Operations", "Warehouse & Logistics", "Facilities", "Housekeeping"; it must NOT be the same as the job title)'
+      : jobFunction;
 
-    const system = 'You are an expert HR copywriter. Write clear, professional, ATS-friendly job descriptions. ALWAYS include a Company name, Location, Employment Type, Department, and an Experience requirement as plain text. Use clean section headings. Be realistic and concise.';
+    const system = 'You are an expert HR copywriter. Write clear, professional, ATS-friendly job descriptions. ALWAYS include a Company name, a specific Location, Employment Type, a real functional Department, and a clear Experience requirement as plain text. Use clean section headings. Be realistic and concise.';
     const userPrompt = `Write a complete job description.
 Role / Title: ${roleType}
-Function / Department: ${jobFunction || 'General'}
+Function / Department: ${functionInstruction}
 Company: ${companyName}
 Location: ${location || 'India (Hybrid)'}
 Employment Type: ${employmentType || 'Full-Time'}
@@ -495,10 +513,10 @@ ${extra ? `Extra context: ${extra}` : ''}
 Format as PLAIN TEXT (no markdown asterisks) with these sections in order:
 Job Title:
 Company:
-Location:
+Location: (be specific — if only a city was given, add the state/region, e.g. "Hyderabad, Telangana"; note Onsite/Hybrid/Remote if it can be reasonably inferred)
 Employment Type:
-Department:
-Experience Required:
+Department: (a real functional department the role sits under — never just repeat the Job Title)
+Experience Required: (a clear range, e.g. "1-2 years" — not a single bare number with no bound)
 Skills: (a single line, comma-separated list of 6-12 CONCISE skill keywords or technologies ONLY — e.g. "Python, TensorFlow, PyTorch, AWS, NLP, Pandas" — no sentences, no descriptions)
 
 About the Role

@@ -407,7 +407,10 @@ async function sendDocumentCollectionEmail(documentData) {
     return `<li style="margin-bottom: 8px;">${documentTypeMap[type] || type}</li>`;
   }).join('');
   
-  // If a specific template ID is provided, use that template
+  // If a specific user-defined template ID is provided, use that; otherwise
+  // fall back to the built-in template matching `template` ('standard' /
+  // 'formal' / 'friendly') so the selected template actually affects the
+  // email that goes out.
   let emailTemplate = null;
   if (templateId && userId) {
     try {
@@ -417,87 +420,36 @@ async function sendDocumentCollectionEmail(documentData) {
       console.error('Error fetching user template:', error);
     }
   }
-  
-  // Use user template if available, otherwise use default template
-  const subject = emailTemplate ? emailTemplate.subject : `Document Collection Request - ${companyName}`;
-  
-  // Replace placeholders in the template
-  let htmlContent = emailTemplate ? emailTemplate.content : `
-    <div style="font-family: Arial, sans-serif; background:#f5f7fb; padding:24px;">
-      <div style="max-width:640px; margin:0 auto; background:#ffffff; border:1px solid #e5e7eb; box-shadow:0 10px 24px rgba(0,0,0,0.06); border-radius:10px; overflow:hidden;">
-        <div style="background:linear-gradient(90deg,#2563eb,#60a5fa); padding:18px 22px; color:#fff;">
-          <div style="font-size:18px; font-weight:700;">{{companyName}}</div>
-          <div style="opacity:0.9; font-size:12px;">Document Collection Request</div>
-        </div>
-        <div style="padding:22px; color:#111827;">
-          <p style="margin:0 0 16px 0;">Dear <strong>{{candidateName}}</strong>,</p>
-          <p style="margin:0 0 16px 0;">Congratulations on your selection! We are pleased to inform you that you have been selected for the position.</p>
-          
-          <div style="background:#fffbeb; border:1px solid #fbbf24; border-radius:8px; padding:16px; margin:16px 0;">
-            <div style="font-weight:700; color:#92400e; margin-bottom:8px; display:flex; align-items:center;">
-              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:8px;">
-                <circle cx="12" cy="12" r="10"></circle>
-                <line x1="12" y1="8" x2="12" y2="12"></line>
-                <line x1="12" y1="16" x2="12.01" y2="16"></line>
-              </svg>
-              Important Next Step
-            </div>
-            <p style="margin:0 0 12px 0;">As part of our onboarding process, we request you to submit the following documents:</p>
-            <ul style="margin:0; padding-left:20px;">
-              {{documentList}}
-            </ul>
-          </div>
-          
-          {{#if customMessage}}
-            <div style="background:#f0f9ff; border:1px solid #7dd3fc; border-radius:8px; padding:16px; margin:16px 0;">
-              <div style="font-weight:700; color:#0369a1; margin-bottom:8px;">Message from HR:</div>
-              <p style="margin:0;">{{customMessage}}</p>
-            </div>
-          {{/if}}
-          
-          <div style="background:#f0fdf4; border:1px solid #86efac; border-radius:8px; padding:16px; margin:16px 0;">
-            <div style="font-weight:700; color:#166534; margin-bottom:8px; display:flex; align-items:center;">
-              <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:8px;">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                <polyline points="14 2 14 8 20 8"></polyline>
-                <line x1="16" y1="13" x2="8" y2="13"></line>
-                <line x1="16" y1="17" x2="8" y2="17"></line>
-                <polyline points="10 9 9 9 8 9"></polyline>
-              </svg>
-              Submission Instructions
-            </div>
-            <p style="margin:0 0 12px 0;">Please upload these documents using the link below:</p>
-            <div style="text-align:center; margin: 16px 0;">
-              <a href="{{uploadLink}}" 
-                 style="background:#10b981; color:#fff; padding:12px 24px; border-radius:8px; text-decoration:none; font-weight:700; display:inline-block;">
-                Upload Documents
-              </a>
-            </div>
-            <p style="margin:0; font-size:13px; color:#374151;">
-              If you have any questions, please contact our HR team at {{hrEmail}}
-            </p>
-          </div>
-          
-          <p style="margin:16px 0 0 0;">We look forward to welcoming you to our team!</p>
-          <p style="margin:16px 0 0 0;">Best regards,<br/><strong>HR Team</strong><br/>{{companyName}}</p>
-        </div>
-      </div>
-    </div>
-  `;
-  
+  if (!emailTemplate) {
+    const { getDefaultTemplate } = require('./documentTemplateService');
+    emailTemplate = getDefaultTemplate(template);
+  }
+
   // Create upload link with document collection ID
-  const uploadLink = documentCollectionId 
+  const uploadLink = documentCollectionId
     ? `${process.env.FRONTEND_URL || 'http://localhost:5173'}/document-upload/${documentCollectionId}`
     : `${process.env.FRONTEND_URL || 'http://localhost:5173'}/document-upload`;
-  
-  // Replace placeholders in the HTML content
-  htmlContent = htmlContent
-    .replace(/{{candidateName}}/g, candidateName)
-    .replace(/{{companyName}}/g, companyName)
-    .replace(/{{documentList}}/g, documentList)
-    .replace(/{{customMessage}}/g, customMessage || '')
-    .replace(/{{uploadLink}}/g, uploadLink)
-    .replace(/{{hrEmail}}/g, process.env.SMTP_USER);
+
+  const placeholders = {
+    candidateName,
+    companyName,
+    documentList,
+    customMessage: customMessage || '',
+    uploadLink,
+    hrEmail: process.env.SMTP_USER,
+  };
+
+  // Templates use simple Handlebars-like syntax: {{#if key}}...{{/if}} blocks
+  // (kept only when the referenced value is truthy) plus flat {{key}}
+  // placeholders. There's no real templating engine wired in, so both need
+  // to be handled explicitly or the raw {{#if}}/{{/if}} markers leak into
+  // the sent email.
+  const renderTemplate = (text) => text
+    .replace(/{{#if\s+(\w+)}}([\s\S]*?){{\/if}}/g, (_match, key, inner) => (placeholders[key] ? inner : ''))
+    .replace(/{{(\w+)}}/g, (match, key) => (key in placeholders ? String(placeholders[key]) : match));
+
+  const subject = renderTemplate(emailTemplate.subject);
+  const htmlContent = renderTemplate(emailTemplate.content);
   
   const mailOptions = {
     from: `"${companyName} | SkillMatrix ATS" <${process.env.SMTP_USER}>`,

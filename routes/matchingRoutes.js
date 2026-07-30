@@ -12,6 +12,9 @@ const upload = multer({ storage: multer.memoryStorage() });
 router.post('/submit', authenticateJWT, checkSubscription, upload.fields([{ name: 'resumes' }, { name: 'job_description' }]), matchingController.submit);
 router.get('/recommendations/candidates', authenticateJWT, matchingController.recommendations);
 router.get('/candidate-filtering', authenticateJWT, matchingController.candidateFiltering);
+// Lean candidate list for the Quick Schedule dropdown — see quickScheduleCandidates
+// in matchingController.js for why this is a separate endpoint.
+router.get('/quick-schedule-candidates', authenticateJWT, matchingController.quickScheduleCandidates);
 router.get('/candidates/segmented', authenticateJWT, matchingController.segmentedCandidates);
 router.get('/consent/:apiResponseId', matchingController.consent);
 

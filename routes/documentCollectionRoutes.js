@@ -4,6 +4,7 @@ const { v4: uuidv4 } = require('uuid');
 const SqlModels = require('../models/sequelize');
 const { Op } = require('sequelize');
 const documentFileService = require('../services/documentFileService');
+const { authenticateJWT } = require('../middleware/auth');
 
 const router = express.Router();
 
@@ -53,7 +54,7 @@ const {
   getDefaultTemplate,
 } = require('../services/documentTemplateService');
 
-router.get('/', async (req, res) => {
+router.get('/', authenticateJWT, async (req, res) => {
   try {
     const where = req.user.isAdmin ? {} : { requestedById: req.user.id };
     const documentCollections = await SqlModels.DocumentCollection.findAll({
@@ -73,7 +74,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-router.post('/request', async (req, res) => {
+router.post('/request', authenticateJWT, async (req, res) => {
   try {
     const { candidateId, assessmentSessionId, documentTypes, customMessage, template, requestedBy, candidateName, candidateEmail } = req.body;
     if (!candidateId || !assessmentSessionId || !documentTypes || !requestedBy) {
@@ -106,6 +107,8 @@ router.post('/request', async (req, res) => {
       candidateEmail: candidateEmailToUse,
     });
 
+    let emailSent = true;
+    let emailError = null;
     try {
       const user = await SqlModels.User.findByPk(requestedBy);
       const { sendDocumentCollectionEmail } = require('../services/interviewService');
@@ -120,11 +123,24 @@ router.post('/request', async (req, res) => {
         userId: requestedBy,
         documentCollectionId: documentCollection.id,
       });
-    } catch (emailError) {
-      console.error('Error sending document collection email:', emailError);
+    } catch (err) {
+      console.error('Error sending document collection email:', err);
+      emailSent = false;
+      emailError = err?.message || 'Unknown email error';
     }
 
-    res.status(201).json({ success: true, message: 'Document collection request created successfully', data: documentCollection });
+    // The record is created either way, but the request only did its job if
+    // the candidate's email actually went out — surface that instead of the
+    // old behavior of swallowing send failures behind a false "success".
+    res.status(201).json({
+      success: true,
+      message: emailSent
+        ? 'Document collection request created successfully'
+        : 'Document collection request created, but the notification email failed to send',
+      emailSent,
+      emailError: emailSent ? undefined : emailError,
+      data: documentCollection,
+    });
   } catch (error) {
     console.error('Error requesting documents:', error);
     res.status(500).json({ success: false, error: 'Failed to create document collection request', details: process.env.NODE_ENV === 'development' ? error.message : undefined });
@@ -196,16 +212,20 @@ router.post('/upload', upload.array('documents'), async (req, res) => {
   }
 });
 
-router.get('/:documentCollectionId', verifyDocumentCollectionOwnership, async (req, res) => {
+// Public — candidates reach this from an emailed link with no login session.
+// The UUID itself is the access token, so no ownership/auth check here.
+router.get('/:documentCollectionId', async (req, res) => {
   try {
-    res.status(200).json({ success: true, data: req.documentCollection });
+    const documentCollection = await SqlModels.DocumentCollection.findByPk(req.params.documentCollectionId);
+    if (!documentCollection) return res.status(404).json({ success: false, error: 'Document collection not found' });
+    res.status(200).json({ success: true, data: documentCollection });
   } catch (error) {
     console.error('Error fetching document collection:', error);
     res.status(500).json({ success: false, error: 'Failed to fetch document collection', details: process.env.NODE_ENV === 'development' ? error.message : undefined });
   }
 });
 
-router.get('/:documentCollectionId/documents/:documentIndex', verifyDocumentCollectionOwnership, async (req, res) => {
+router.get('/:documentCollectionId/documents/:documentIndex', authenticateJWT, verifyDocumentCollectionOwnership, async (req, res) => {
   try {
     const { documentCollectionId, documentIndex } = req.params;
     const { view, bulk } = req.query;
@@ -253,7 +273,7 @@ router.get('/:documentCollectionId/documents/:documentIndex', verifyDocumentColl
   }
 });
 
-router.put('/:documentCollectionId/verify', verifyDocumentCollectionOwnership, async (req, res) => {
+router.put('/:documentCollectionId/verify', authenticateJWT, verifyDocumentCollectionOwnership, async (req, res) => {
   try {
     const { verifiedBy, verificationNotes } = req.body;
     const documentCollection = req.documentCollection;
@@ -269,7 +289,7 @@ router.put('/:documentCollectionId/verify', verifyDocumentCollectionOwnership, a
   }
 });
 
-router.put('/:documentCollectionId/reject', verifyDocumentCollectionOwnership, async (req, res) => {
+router.put('/:documentCollectionId/reject', authenticateJWT, verifyDocumentCollectionOwnership, async (req, res) => {
   try {
     const { rejectedBy, rejectionReason } = req.body;
     const documentCollection = req.documentCollection;
@@ -286,7 +306,7 @@ router.put('/:documentCollectionId/reject', verifyDocumentCollectionOwnership, a
 });
 
 // Template Management Routes
-router.get('/templates', async (req, res) => {
+router.get('/templates', authenticateJWT, async (req, res) => {
   try {
     const templates = await getUserTemplates(req.user.id);
     res.status(200).json({ success: true, data: templates });
@@ -296,7 +316,7 @@ router.get('/templates', async (req, res) => {
   }
 });
 
-router.post('/templates', async (req, res) => {
+router.post('/templates', authenticateJWT, async (req, res) => {
   try {
     const template = await createTemplate(req.body, req.user.id);
     res.status(201).json({ success: true, message: 'Template created successfully', data: template });
@@ -306,7 +326,7 @@ router.post('/templates', async (req, res) => {
   }
 });
 
-router.put('/templates/:templateId', async (req, res) => {
+router.put('/templates/:templateId', authenticateJWT, async (req, res) => {
   try {
     const template = await updateTemplate(req.params.templateId, req.body, req.user.id);
     if (!template) return res.status(404).json({ success: false, error: 'Template not found' });
@@ -317,7 +337,7 @@ router.put('/templates/:templateId', async (req, res) => {
   }
 });
 
-router.delete('/templates/:templateId', async (req, res) => {
+router.delete('/templates/:templateId', authenticateJWT, async (req, res) => {
   try {
     const result = await deleteTemplate(req.params.templateId, req.user.id);
     if (!result) return res.status(404).json({ success: false, error: 'Template not found' });
@@ -328,7 +348,7 @@ router.delete('/templates/:templateId', async (req, res) => {
   }
 });
 
-router.get('/:documentCollectionId/verify-files', verifyDocumentCollectionOwnership, async (req, res) => {
+router.get('/:documentCollectionId/verify-files', authenticateJWT, verifyDocumentCollectionOwnership, async (req, res) => {
   try {
     const verificationResult = await documentFileService.verifyDocumentCollection(req.params.documentCollectionId);
     return res.json({ success: true, verification: verificationResult, timestamp: new Date().toISOString() });
@@ -338,7 +358,7 @@ router.get('/:documentCollectionId/verify-files', verifyDocumentCollectionOwners
   }
 });
 
-router.get('/:documentCollectionId/bulk-urls', verifyDocumentCollectionOwnership, async (req, res) => {
+router.get('/:documentCollectionId/bulk-urls', authenticateJWT, verifyDocumentCollectionOwnership, async (req, res) => {
   try {
     const { mode = 'view' } = req.query;
     const documentCollection = req.documentCollection;

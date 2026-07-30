@@ -55,6 +55,13 @@ module.exports = (sequelize) => {
         defaultValue: 'pending',
       },
       reportGeneratedAt: { type: DataTypes.DATE },
+      // Candidate identity check (email OTP) before assessment content is
+      // released. otpCode is a sha256 hash, never the plain code. Verifying
+      // clears otpCode/otpExpiresAt (single-use) and sets otpVerifiedAt,
+      // which is what gates access to questions/interviewRoomToken.
+      otpCode: { type: DataTypes.STRING },
+      otpExpiresAt: { type: DataTypes.DATE },
+      otpVerifiedAt: { type: DataTypes.DATE },
     },
     { tableName: 'AssessmentSessions', timestamps: true }
   );

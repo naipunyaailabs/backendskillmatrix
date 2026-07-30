@@ -72,11 +72,13 @@ exports.submit = async (req, res, next) => {
 
 exports.recommendations = async (req, res, next) => {
   try {
-    // TODO: SEQUELIZE - candidateConsent is a JSON column. MSSQL nested JSON filtering may
-    // require raw SQL (JSON_VALUE). The object-form where below may not be honored by the
-    // dialect; verify against the configured database.
-    const query = { candidateConsent: { allowedToShare: true } };
-    const sharedResponses = await ApiResponse.findAll({ where: query, order: [['createdAt', 'DESC']] });
+    // candidateConsent is a JSON-string column with a parse-on-read getter (see
+    // models/sequelize/apiResponse.js) — Sequelize can't push a nested-object
+    // where clause into SQL against it (throws "unknown operator"), so filter
+    // in JS after fetching, same as candidateFiltering does for its own JSON
+    // fields above.
+    const allResponses = await ApiResponse.findAll({ order: [['createdAt', 'DESC']] });
+    const sharedResponses = allResponses.filter(r => r.candidateConsent?.allowedToShare === true);
 
     const testScores = await TestResult.findAll();
     const sessions = await AssessmentSession.findAll();
@@ -309,6 +311,59 @@ exports.consent = async (req, res, next) => {
   } catch (error) {
     console.error('Consent update error:', error);
     res.status(500).send('Server error while updating consent.');
+  }
+};
+
+// Dedicated lean endpoint for the "Quick Schedule from an existing candidate"
+// dropdown in ScheduleTestForm.jsx. That dropdown used to call
+// candidateFiltering (built for the full All Candidates table) purely to read
+// name/email/jobTitle/resumeId/jobDescriptionId — 4.2-8.2s and ~213KB measured
+// live for a handful of fields. This touches ONLY ApiResponse plus one batched
+// Resume/JobDescription filename lookup — no TestResult/AssessmentSession
+// whole-table scans, no ScheduledTest/Application/Candidate merge.
+exports.quickScheduleCandidates = async (req, res, next) => {
+  try {
+    const responses = await ApiResponse.findAll({
+      where: { userId: req.user.id },
+      attributes: ['id', 'resumeId', 'jobDescriptionId', 'matchingResult'],
+      order: [['createdAt', 'DESC']],
+    });
+
+    const resumeIds = [...new Set(responses.map((r) => r.resumeId).filter(Boolean))];
+    const jdIds = [...new Set(responses.map((r) => r.jobDescriptionId).filter(Boolean))];
+
+    const [resumeDocs, jdDocs] = await Promise.all([
+      resumeIds.length ? Resume.findAll({ where: { id: { [Op.in]: resumeIds } }, attributes: ['id', 'filename'] }) : [],
+      jdIds.length ? JobDescription.findAll({ where: { id: { [Op.in]: jdIds } }, attributes: ['id', 'filename'] }) : [],
+    ]);
+    const resumeFilenameMap = new Map(resumeDocs.map((r) => [r.id, r.filename]));
+    const jdFilenameMap = new Map(jdDocs.map((jd) => [jd.id, jd.filename]));
+
+    const seen = new Set();
+    const candidates = [];
+    for (const r of responses) {
+      const rd = r.matchingResult?.[0]?.['Resume Data'] || {};
+      const email = (rd.email || '').trim();
+      if (!email || !r.resumeId || !r.jobDescriptionId) continue;
+      if (seen.has(email)) continue;
+      seen.add(email);
+
+      candidates.push({
+        key: r.id,
+        name: rd.name || email,
+        email,
+        jobTitle: rd['Job Title'] || '',
+        resumeId: r.resumeId,
+        jobDescriptionId: r.jobDescriptionId,
+        resumeFilename: resumeFilenameMap.get(r.resumeId) || null,
+        jdFilename: jdFilenameMap.get(r.jobDescriptionId) || null,
+      });
+    }
+
+    res.status(200).json(candidates);
+  } catch (error) {
+    console.error('Error fetching quick-schedule candidates:', error.message);
+    res.status(500).json({ error: 'Failed to fetch candidates for quick schedule' });
   }
 };
 

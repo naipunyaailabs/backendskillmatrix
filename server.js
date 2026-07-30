@@ -8310,8 +8310,12 @@ app.get('/api/candidate-decisions', authenticateJWT, async (req, res) => {
 // ==============================
 
 // Document Collection Routes
+// Not gated behind authenticateJWT here: candidates reach GET /:id and
+// POST /upload from an emailed link with no login session. The HR-only
+// endpoints (list, request, verify, templates, etc.) apply authenticateJWT
+// themselves inside documentCollectionRoutes.js.
 const documentCollectionRoutes = require('./routes/documentCollectionRoutes');
-app.use('/api/document-collection', authenticateJWT, documentCollectionRoutes);
+app.use('/api/document-collection', documentCollectionRoutes);
 
 // Lead Capture Routes (No authentication required)
 const leadRoutes = require('./routes/leadRoutes');
